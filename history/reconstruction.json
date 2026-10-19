@@ -1,0 +1,115 @@
+{
+  "reconstructed_on": "2026-10-19",
+  "original_fork_head": "baa4fd41a8ed1751b0a6ad0bccfe538ab31b95d1",
+  "original_code_sha256": "126ac32cfd56d83452a2834ed493cf944da52af59b9eea404ea84a026539cba2",
+  "historical_code_path": "CrushOn Chat Exporter",
+  "current_code_path": "CrushOn-Exporter-Plus.user.js",
+  "snapshots": [
+    {
+      "version": "1.7.0",
+      "commit": "a3738bc114d2f9181e5a50daa6b52bc6cb33b0fb",
+      "sha256": "80d33f509c1d7f10f1c43f5807df5e33816ad501acb82cbbed622be87d751093",
+      "bytes": 54514,
+      "evidence": "Claude Code backup 27960659a6164c2f@v1; session 4c609aec-4835-4d0e-a049-0df2ca9ed8d1. Saved Aug 18, 2026; original authoring date is not a Git date."
+    },
+    {
+      "version": "1.8.0",
+      "commit": "9a659e55738fc9ea47a8cc4fe18434ad43180c21",
+      "sha256": "f8573a33e239ff98f0120764692b9f396cd44e66b6d478efc8cae787a9b52fae",
+      "bytes": 59209,
+      "evidence": "Claude Code backups 27960659a6164c2f@v2 and a95b3933dae09b9b@v1 are identical; session 4c609aec-4835-4d0e-a049-0df2ca9ed8d1, Aug 18, 2026."
+    },
+    {
+      "version": "1.9.0",
+      "commit": "37ae4c9b911fce9308430727945249f28ac6486b",
+      "sha256": "1275d9a93299161720c9dfa67da96aaf563c3bad7109a8e78a74b9d893ede039",
+      "bytes": 66246,
+      "evidence": "Claude Code backup a95b3933dae09b9b@v2; session 4c609aec-4835-4d0e-a049-0df2ca9ed8d1, Aug 18, 2026."
+    },
+    {
+      "version": "1.9.1",
+      "commit": "5dfaed716f627a13ba80e0e9c169887f62570324",
+      "sha256": "ad39071a728b4a6d3a674b974f45e3479e040f4d3c7cc710ec02ef71d3de3f77",
+      "bytes": 66639,
+      "evidence": "Claude Code backup a95b3933dae09b9b@v3, Aug 18, 2026. Identical to exporter blob in card-creator commit 5ab25e7857d3eb88c583b741c2d4bb03e3ec0a24 and local PLUS copies; no uncommitted exporter delta found."
+    },
+    {
+      "version": "1.9.2",
+      "commit": "09e25953c5b26bab5810010b0540294a45c02575",
+      "sha256": "ece3bde8ab5ea17fe8b641d6b190a6efc63934aacc4309dacac78f1f83463016",
+      "bytes": 78786,
+      "evidence": "Complete saved Codex attachment af58ef3f-8155-4a79-8802-3c433a8da742/pasted-text.txt. Sept 10, 2026 is an owner-supplied lead; original creation timestamp unverified.",
+      "variant": "expanded attachment; original chronology relative to kit copy unknown"
+    },
+    {
+      "version": "1.9.2",
+      "commit": "b82e8cea0a1dc56481b725c9ed56c2e946d08dca",
+      "sha256": "fb21d5b97ab13d11b3120f14ffc27a0c9439657f609478ff909140c3b3dbb116",
+      "bytes": 68601,
+      "evidence": "Kit reports archived save 2026-09-10T07:59:20Z. Distinct source representation from the expanded attachment already committed; order between variants unverified. Mostly formatting/comments and equivalent small rewrites, no feature delta found.",
+      "variant": "compact history-kit copy; original chronology relative to attachment unknown"
+    },
+    {
+      "version": "2.1.1",
+      "commit": "33f00d9ab5f0720ce54c9eaa7b7a3679affc409f",
+      "sha256": "23783adcd8d1b075e4bf17495bf8f0a07879f5e92ebb3c28b9a8fffbf4c72ec0",
+      "bytes": 91791,
+      "evidence": "Kit reports archived save 2026-09-11T06:05:21Z. Kit states a second 2026-09-16T00:07:40Z copy was byte-identical, but only one original-content copy is supplied; duplicate claim not independently rechecked."
+    },
+    {
+      "version": "2.2.0",
+      "commit": "0a29731d625f2d2879b72da2cf5a67b8130e2c0a",
+      "sha256": "8bf0aba42cdd1f68a85729695dfee8a471ef15f447648856dd453568ad55638e",
+      "bytes": 96598,
+      "evidence": "Kit reports archived save 2026-10-19T17:10:54Z. Complete surviving source for the previously missing image-restoration revision."
+    },
+    {
+      "version": "2.3.0",
+      "commit": "bdf94358ef4cf98726da99638af9c4f8e5465b8e",
+      "sha256": "cb53f8d9ce314cb30aca6dc456afc2c4e6af3295bfb205fbe6856cc0903d2d4f",
+      "bytes": 112219,
+      "evidence": "Original Downloads Markdown body preserved. Kit reports archived save 2026-10-19T17:42:31Z and matches this code except it omits the final newline."
+    }
+  ],
+  "raw_v2_3_0_markdown_sha256": "74ec5189f923797f6043be87767a9122dc5e1278376111a9f87f2b2b288ebf8f",
+  "missing_complete_versions": [],
+  "pre_kit_backup": {
+    "branch": "recovery/pre-history-kit-20261019",
+    "commit": "582ba71fe61d650d1c201be67e1d6bf1260ac369"
+  },
+  "history_kit_timestamp_basis": "Kit-supplied archived creation/upload timestamps, not independently inspected original metadata or original Git dates.",
+  "recovered_readme": {
+    "commit": "72f841ff92cedb1c129bf86bbcc90ba3adf0b686",
+    "sha256": "0e76b5062a438d6e5a3892759aaa10cb765d6a112436da0e025dd7c1d43ddb35",
+    "bytes": 8542,
+    "kit_reported_saved_at_utc": "2026-10-19T18:22:37Z"
+  },
+  "unresolved_evidence": [
+    "Original chronology of the two distinct v1.9.2 representations",
+    "Second v2.1.1 save not supplied separately; byte identity reported by kit only",
+    "Kit timestamps are supplied provenance and not independently verified original file metadata",
+    "Other undocumented intermediate revisions may not have survived"
+  ],
+  "kit_script_variants": [
+    {
+      "version": "1.9.2",
+      "sha256": "fb21d5b97ab13d11b3120f14ffc27a0c9439657f609478ff909140c3b3dbb116",
+      "bytes": 68601
+    },
+    {
+      "version": "2.1.1",
+      "sha256": "23783adcd8d1b075e4bf17495bf8f0a07879f5e92ebb3c28b9a8fffbf4c72ec0",
+      "bytes": 91791
+    },
+    {
+      "version": "2.2.0",
+      "sha256": "8bf0aba42cdd1f68a85729695dfee8a471ef15f447648856dd453568ad55638e",
+      "bytes": 96598
+    },
+    {
+      "version": "2.3.0",
+      "sha256": "7eb167980d7fdfb68e0e0a921748a58fd098c5a7f815fdce3a9fc5c45a0f3f3a",
+      "bytes": 112218
+    }
+  ]
+}

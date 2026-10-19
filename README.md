@@ -7,6 +7,10 @@ A userscript for exporting [CrushOn.AI](https://crushon.ai/) conversations and c
 
 > **Note:** This is an independently modified fork, not an official CrushOn.AI tool. CrushOn's site and APIs can change without notice. Some functions are best-effort and may require further updates.
 
+## Recovery and verification
+
+[HISTORY.md](HISTORY.md) records recovered snapshots and their provenance. The original author’s history is preserved. The new history was reconstructed from surviving files; archived save dates are not original Git commit dates. Source integrity and JavaScript syntax were checked. Live browser behavior has not been verified during this recovery.
+
 ## Features
 
 ### Export conversations
@@ -41,7 +45,7 @@ A compact draggable toolbar offers **PNG**, **JSONL**, and **TXT** output toggle
 
 Install a userscript manager in a supported browser, then install the JavaScript userscript from this fork:
 
-**[`CrushOn_Exporter_v2.3.0_Image_Fix.user.js`](./CrushOn_Exporter_v2.3.0_Image_Fix.user.js)**
+**[`CrushOn-Exporter-Plus.user.js`](./CrushOn-Exporter-Plus.user.js)**
 
 - **Desktop Firefox:** Use a userscript manager such as Violentmonkey, then install or paste the contents of the `.user.js` file.
 - **iPhone Safari:** Use a Safari userscript extension such as [Userscripts](https://github.com/quoid/userscripts) and enable it for `crushon.ai`. Save the script as a `.user.js` file in the extension's configured script directory.
