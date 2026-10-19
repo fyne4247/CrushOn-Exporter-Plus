@@ -1,15 +1,21 @@
-# CrushOnAI-Chat-Exporter
-Capture chats and export as TXT/HTML.<br>
+# CrushOn Exporter Plus
 
-**V1.6 - Updated for latest site change.**<br>
-**V1.5 - Now easier, cleaner, and includes a clear separation between "AI" and "User" messages.**<br>
-**Only tested in Firefox (PC+Android) with ViolentMonkey**
+An expanded fork of [CookieLoverAnon's CrushOnAI Chat Exporter](https://github.com/CookieLoverAnon/CrushOnAI-Chat-Exporter).
+The original author's Git history is preserved. This fork adds recovered local
+revisions through v2.3.0.
 
-Instructions: <br>
-Install script to Violentmonkey<br>
-Enter the chat you wish to download<br>
-Click "Capture now" and wait for confirmation. Then Proceed to export as either .TXT/HTML.<br>
-I've included a "read me" section in the script to explain other features and manual functions in the event of an error.<br>
+The current userscript is [CrushOn-Exporter-Plus.user.js](CrushOn-Exporter-Plus.user.js).
+Import it into your userscript manager to use the recovered v2.3.0 source.
+Its code includes TXT/HTML and SillyTavern JSONL export, character-card PNG
+export, speaker calibration, avatar restoration, and capture controls.
+It reads the current authenticated CrushOn page/session and requests image
+resources for export. Only export content you have access to.
 
+[HISTORY.md](HISTORY.md) explains the recovered versions, evidence, and missing
+intermediate copies. Reconstruction commits were made in October 2026; they
+are not backdated original development commits. Syntax and source integrity
+were checked; live browser compatibility has not been verified in this recovery.
 
-I created this script for myself because I wanted to be able to export my conversations, feed them into ChatGPT, and get a summary to improve the quality of my chats. I added the HTML function for those who wish to preserve their memories off-site. I hope this helps you.<br>
+Credit for the original Chat Exporter belongs to CookieLoverAnon. The inherited
+repository contains no license file; this reconstruction does not add or assume
+a redistribution license.
