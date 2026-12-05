@@ -5160,7 +5160,7 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
         );
       }
 
-      const options = {
+      GM_xmlhttpRequest({
         method:'GET',
         url,
         responseType:'blob',
