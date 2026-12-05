@@ -41,7 +41,7 @@ Every button works independently. For example, select **TXT + CHAR** to download
 - Your active SillyTavern persona name is used for your messages, and `{{user}}`/`{{char}}` are filled in.
 - Memories are not sent; they stay file-only.
 
-It uses SillyTavern's HTTP API through your userscript manager (tested design: Violentmonkey), so it needs `GM_xmlhttpRequest` and works wherever you can open SillyTavern's address from the same browser. SillyTavern with basic auth or user accounts is not supported yet.
+It uses SillyTavern's HTTP API through your userscript manager (tested design: Violentmonkey), so it needs cross-site request permission (`GM_xmlhttpRequest` or `GM.xmlHttpRequest`) and works wherever you can open SillyTavern's address from the same browser. SillyTavern with basic auth or user accounts is not supported yet.
 
 ## Settings and memories
 

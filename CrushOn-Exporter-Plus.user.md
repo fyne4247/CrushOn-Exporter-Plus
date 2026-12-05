@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter v2
 // @namespace    co-export-plus
-// @version      2.8.0
+// @version      2.8.1
 // @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -10,9 +10,11 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_download
+// @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
 // @grant        GM_info
 // @connect      *
+// ==/UserScript==
 
 
 (function () {
@@ -101,17 +103,24 @@
         if(ST.connected && generation === ST.generation) stReset();
         reject(new Error(message));
       };
-      if(typeof GM_xmlhttpRequest !== 'function') return reject(new Error('this userscript manager has no GM_xmlhttpRequest'));
+      const request = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
+        : typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest.bind(GM)
+        : null;
+      if(!request) return reject(new Error('The exporter needs cross-site request permission. Update the installed userscript, allow its requested permissions, then reload CrushOn.'));
       const h = Object.assign({}, headers || {});
       let data;
       if(json !== undefined){ h['Content-Type'] = 'application/json'; data = JSON.stringify(json); }
       else if(form) data = form;
-      GM_xmlhttpRequest({
+      const options = {
         method, url: ST.url + path, headers: h, data, timeout: 60000,
         onload: r => generation === ST.generation ? resolve(r) : reject(new Error('Connection settings changed')),
         onerror: () => fail('Could not reach SillyTavern at ' + ST.url),
         ontimeout: () => fail('SillyTavern did not answer in time')
-      });
+      };
+      const result = request(options);
+      if(typeof result?.then === 'function'){
+        result.then(response => { if(response) options.onload(response); }, options.onerror);
+      }
     });
   }
   async function stToken(force){
@@ -1533,7 +1542,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.0'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.1'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -5151,7 +5160,7 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
         );
       }
 
-      GM_xmlhttpRequest({
+      const options = {
         method:'GET',
         url,
         responseType:'blob',
