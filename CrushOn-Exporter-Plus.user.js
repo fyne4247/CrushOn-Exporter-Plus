@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter v2
 // @namespace    co-export-plus
-// @version      2.8.1
+// @version      2.8.2
 // @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -60,6 +60,7 @@
   };
   const sendFormat = key => ST.enabled && ST.connected && EXPORT_FORMATS[key];
   const hasDownloads = () => EXPORT_FORMATS.png || EXPORT_FORMATS.jsonl || EXPORT_FORMATS.txt;
+  const onlyPngDownload = () => EXPORT_FORMATS.png && !EXPORT_FORMATS.jsonl && !EXPORT_FORMATS.txt;
   function routeEntry(entry, format, local, remote){
     if(EXPORT_FORMATS[format]) local.push(entry);
     if(sendFormat(format === 'png' ? 'char' : 'chat')) remote.push(entry);
@@ -1542,7 +1543,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.1'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.2'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2469,7 +2470,10 @@
 
     let stText='';
     if(remote.length) stText=(await stSendEntries(remote)).text;
-    if(hasDownloads()){
+    const standalone = onlyPngDownload();
+    if(standalone && card){
+      cardNote = await saveExportedPng(ctx.aiName, ctx.route.characterId, card.data);
+    }else if(!standalone && hasDownloads()){
       const folder=`${base} - ${safeFilePart(ctx.route.conversationId,'chat')}/`;
       const zip=makeZip([{name:folder+'manifest.json', data:JSON.stringify(manifest, null, 2)}]
         .concat(outputs.map(o=>({name:folder+o.name, data:o.data}))));
@@ -2480,7 +2484,7 @@
     const saved=(kinds ? `a ${kinds} per branch` : 'no chat files')+(card && EXPORT_FORMATS.png ? ', the character .png' : '')+' + manifest.json';
     const lines=[
       `Exported ${tree.branches.length} branch${tree.branches.length===1?'':'es'} (${manifest.counts.nodes} messages in the tree, ${tree.forks.length} fork point${tree.forks.length===1?'':'s'}).`,
-      hasDownloads() ? `Saved one .zip: ${saved}.` : 'Nothing saved to disk (destination: SillyTavern only).',
+      standalone ? '' : hasDownloads() ? `Saved one .zip: ${saved}.` : 'Nothing saved to disk (destination: SillyTavern only).',
       stText,
       tree.foldedRegens ? `${tree.foldedRegens} older regenerated repl${tree.foldedRegens===1?'y':'ies'} ${KEEP_REGENS ? 'kept as swipes' : 'left out (⚙ → Keep regenerations)'}.` : '',
       cardNote,
@@ -2620,6 +2624,7 @@
 
   async function exportAllChats(characterId=null){
     const includeBranches=INCLUDE_BRANCHES;
+    const standalone = !!characterId && onlyPngDownload();
     const includeMemories=!characterId && MASTER_MEMORIES && hasDownloads();
     closeMenus();
     if(noFormatPicked()) return false;
@@ -2653,7 +2658,7 @@
       (includeBranches ? `Every branch of each ${item} will be saved. ` : `The newest branch of each ${item} will be saved. `)+
       `Allow about ${mins} minute${mins===1?'':'s'} for the export. `+
       (EXPORT_FORMATS.png ? (characterId
-        ? 'The ZIP includes one PNG character card for all storylines, if available. '
+        ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
       (characterId ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
@@ -2766,8 +2771,12 @@
       const sent=await stSendEntries(remote);
       stText=sent.text; stProblems=sent.out.failed;
     }
-    let zip=null;
-    if(hasDownloads()){
+    let zip=null, pngNote='';
+    if(standalone){
+      const card = entries.find(entry => entry.name.endsWith('.png'));
+      pngNote = card ? await saveExportedPng(list.chats[0].characterName, characterId, card.data)
+        : 'PNG skipped — ' + (cards[0]?.why || 'no card available');
+    }else if(hasDownloads()){
       updatePrompt('Packing the .zip…', {ok:false, cancel:false});
       await sleep(50);
       try{
@@ -2785,7 +2794,7 @@
     const lines=[
       stopped ? `Stopped early. Saved what was collected (${chatResults.length} of ${list.chats.length} chats attempted).` : `Attempted all ${list.chats.length} chats.`,
       foldedRegens ? `${foldedRegens} older regenerated repl${foldedRegens===1?'y':'ies'} ${KEEP_REGENS ? 'kept as swipes' : 'left out'}.` : '',
-      EXPORT_FORMATS.png ? `${cards.filter(c=>c.ok).length} of ${cards.length} character cards saved${cards.some(c=>!c.ok) ? '; see manifest.json → cards for the rest' : ''}.` : '',
+      standalone ? pngNote : EXPORT_FORMATS.png ? `${cards.filter(c=>c.ok).length} of ${cards.length} character cards saved${cards.some(c=>!c.ok) ? '; see manifest.json → cards for the rest' : ''}.` : '',
       `${manifestFiles.length} branches across ${charFolder.size} characters${zip ? ', '+(zip.size>=1048576 ? (Math.round(zip.size/1048576*10)/10)+' MB' : Math.max(1,Math.round(zip.size/1024))+' KB') : ''}.`,
       stText,
       incomplete.length ? `${incomplete.length} chat(s) came back incomplete; see WARNINGS-AND-ERRORS.txt.` : 'Every exported chat came back complete.',
@@ -3656,6 +3665,11 @@
       if(e?.name !== 'AbortError') showPrompt('Could not open a PNG save folder: ' + (e?.message || e),
         {okText:'ok', cancel:false, onOK:hidePrompt});
     }
+  }
+
+  async function saveExportedPng(name, id, bytes){
+    try{ return await saveCharacterCard(name, id, bytes); }
+    catch(e){ return 'PNG save failed: ' + (e?.message || e); }
   }
 
   async function saveCharacterCard(name, id, bytes){
