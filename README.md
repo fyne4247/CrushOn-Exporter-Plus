@@ -12,7 +12,9 @@ On iPhone or iPad, use a Safari extension such as [Userscripts](https://github.c
 
 Open a character chat, select **TXT**, **JSONL**, and/or **PNG** in the floating toolbar, then press **↓**. A *storyline* is a separate chat with the same character.
 
-For just the character card, select **PNG** alone and press **↓**. You get one `.png` with the SillyTavern character JSON embedded. Standalone PNG downloads use the character name as the filename. PNG-only export skips chat history in both **ONE** and **ALL**, even with **Include branches** on. A character chat address ending in `/chat?from=DETAIL` is enough.
+For just the character card, select **PNG** alone and press **↓**. You get one `.png` with the SillyTavern character JSON embedded. Standalone PNGs use `Character Name - CrushOn ID.png`. PNG-only export skips chat history in both **ONE** and **ALL**, even with **Include branches** on. A character chat address ending in `/chat?from=DETAIL` is enough.
+
+In browsers that support choosing a save folder, open **⚙ → Choose PNG save folder…** to save one card per CrushOn ID. The exporter checks the ID inside existing PNG cards in that folder, including cards saved under older filenames. Pick the same folder again after reloading the tab. Without a selected folder, standalone PNGs use your browser’s normal download behavior.
 
 When you select **TXT** or **JSONL**, the chat settings apply.
 

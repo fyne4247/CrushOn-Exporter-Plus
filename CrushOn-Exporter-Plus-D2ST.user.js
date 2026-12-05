@@ -131,37 +131,6 @@
     }
   }
 
-  const ST_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-  function stCrushonId(card){
-    const x = card?.data?.extensions?.crushon || card?.extensions?.crushon;
-    if(!x) return null;
-    if(x.id) return String(x.id).toLowerCase();
-    const m = String(x.url || '').match(ST_UUID);
-    return m ? m[0].toLowerCase() : null;
-  }
-  // CrushOn id stored in a card PNG's chara chunk.
-  function stPngCardId(bytes){
-    try{
-      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      let p = 8;
-      while(p + 8 <= bytes.length){
-        const len = dv.getUint32(p);
-        const type = new TextDecoder('latin1').decode(bytes.subarray(p + 4, p + 8));
-        if(type === 'tEXt'){
-          const body = bytes.subarray(p + 8, p + 8 + len);
-          const z = body.indexOf(0);
-          if(new TextDecoder('latin1').decode(body.subarray(0, z)) === 'chara'){
-            const bin = atob(new TextDecoder('latin1').decode(body.subarray(z + 1)));
-            const json = new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0)));
-            return stCrushonId(JSON.parse(json));
-          }
-        }
-        p += 12 + len;
-      }
-    }catch(_){}
-    return null;
-  }
-
   // ST's own chat-file timestamp: YYYY-MM-DD@HHhMMmSSsMMMms
   function stStamp(iso){
     const d = new Date(iso);
@@ -192,7 +161,7 @@
     const list = await stCall('/api/characters/all', {json: {}});
     const byId = new Map();
     for(const c of (Array.isArray(list) ? list : [])){
-      const id = stCrushonId(c);
+      const id = cardCrushonId(c);
       if(id) byId.set(id, {avatar: c.avatar, name: c.name});
     }
     return byId;
@@ -227,7 +196,7 @@
       for(const c of cards){
         done++;
         updatePrompt(`Sending to SillyTavern… card ${done}/${cards.length}`, {ok:false, cancel:false});
-        const id = stPngCardId(c.data);
+        const id = pngCardCrushonId(c.data);
         if(id && known.has(id)){ out.cardsHad++; continue; }
         try{
           const form = new FormData();
@@ -465,8 +434,12 @@
     });
   }
 
+  let PNG_FOLDER = null;
+
   // ---------- settings menu labels ----------
   function updateToolsMenuLabels(){
+    const folderBtn=$('#coPngFolder');
+    if(folderBtn) folderBtn.textContent = PNG_FOLDER ? `Use browser downloads (leave ${PNG_FOLDER.name})` : 'Choose PNG save folder…';
     const imgBtn=$('#coToggleImages');
     if(imgBtn) imgBtn.textContent = 'Restore missing pictures: ' + (IMAGE_FIX_ENABLED ? 'ON' : 'OFF');
     const branchBtn=$('#coToggleBranches');
@@ -826,6 +799,11 @@
       bDebug,
       debug
     );
+    if(typeof window.showDirectoryPicker === 'function'){
+      mExp.querySelector('#coToggleImages').after(
+        toggle('coPngFolder', 'Check the selected folder for existing character cards before saving', togglePngFolder)
+      );
+    }
     document.body.appendChild(mExp);
     setScope(EXPORT_SCOPE); // refresh labels that live in the menu
 
@@ -1974,10 +1952,6 @@
     return String(s||'').replace(/[\\/:*?"<>|\u0000-\u001f]+/g,'_').replace(/\s+/g,' ').trim().replace(/^\.+/,'').slice(0,48) || fallback;
   }
 
-  function cardDownloadName(name){
-    return `${safeFilePart(name, 'character')}.png`;
-  }
-
   function isoOrBlank(t){ return t!==null && t!==undefined && Number.isFinite(t) ? new Date(t).toISOString() : ''; }
 
   // CrushOn's "memory" messages (memoryMessages): history CrushOn attaches to
@@ -3102,13 +3076,21 @@
       updatePrompt('Reading the character profile…', {ok:false, cancel:false});
       let c;
       try{ c=await characterPngById(f.characterId, f.charName); }catch(e){ c={ok:false, why:String(e?.message||e)}; }
-      if(c.ok) outputs.push({name:cardDownloadName(c.name), data:c.bytes, mime:'image/png'});
+      if(c.ok) outputs.push({name:c.name, data:c.bytes, mime:'image/png'});
       else cardNote='PNG skipped — '+c.why;
     }
     const wasMulti=MULTI_DOWNLOAD;
     MULTI_DOWNLOAD=outputs.length>1;
     try{
-      for(const o of outputs){ download(o.name, o.data, o.mime); if(outputs.length>1) await sleep(350); }
+      for(const o of outputs){
+        if(o.mime === 'image/png'){
+          try{ cardNote = await saveCharacterCard(o.name, f.characterId, o.data); }
+          catch(e){ cardNote = 'PNG failed — ' + (e?.message || e); }
+        }else{
+          download(o.name, o.data, o.mime);
+        }
+        if(outputs.length>1) await sleep(350);
+      }
     }finally{ setTimeout(()=>{ MULTI_DOWNLOAD=wasMulti; }, 0); }
     updatePrompt([
       `Exported the memory${f.title ? ' “'+f.title+'”' : ''} with ${f.charName}: ${f.messages} message${f.messages===1?'':'s'}.`,
@@ -3618,6 +3600,68 @@
     })();
   };
 
+  async function togglePngFolder(){
+    closeMenus();
+    if(PNG_FOLDER){
+      PNG_FOLDER = null;
+      updateToolsMenuLabels();
+      return;
+    }
+    try{
+      PNG_FOLDER = await window.showDirectoryPicker({id:'crushon-cards', mode:'readwrite'});
+      updateToolsMenuLabels();
+      showPrompt(`Standalone PNGs will be checked and saved in “${PNG_FOLDER.name}” until you reload this tab.`,
+        {okText:'ok', cancel:false, onOK:hidePrompt});
+    }catch(e){
+      if(e?.name !== 'AbortError') showPrompt('Could not open a PNG save folder: ' + (e?.message || e),
+        {okText:'ok', cancel:false, onOK:hidePrompt});
+    }
+  }
+
+  async function saveCharacterCard(name, id, bytes){
+    const characterId = String(id || '').toLowerCase();
+    if(!/^[a-z0-9_-]+$/.test(characterId)) throw new Error('Could not identify this CrushOn character.');
+    const filename = `${safeFilePart(name, 'character')} - ${characterId}.png`;
+    const folder = PNG_FOLDER;
+    if(!folder){
+      download(filename, bytes, 'image/png');
+      if(ST.armed && !stWantsFile()) return 'Character card prepared for SillyTavern.';
+      return `Download requested for ${filename}`;
+    }
+    if(stQueue(filename, bytes)) return 'Character card prepared for SillyTavern.';
+
+    // Check file contents so cards saved by earlier versions or renamed by
+    // the user also count, and a shared character name doesn't block a save.
+    return navigator.locks.request(`co-png:${characterId}`, async ()=>{
+      for await(const entry of folder.values()){
+        if(entry.kind !== 'file' || !/\.png$/i.test(entry.name)) continue;
+        let existingBytes;
+        try{
+          const file = await entry.getFile();
+          existingBytes = new Uint8Array(await file.arrayBuffer());
+        }catch(e){
+          if(e?.name === 'NotFoundError') continue;
+          throw e;
+        }
+        if(pngCardCrushonId(existingBytes) === characterId){
+          return `Already saved in “${folder.name}” as ${entry.name}`;
+        }
+      }
+
+      const handle = await folder.getFileHandle(filename, {create:true});
+      if((await handle.getFile()).size) throw new Error(`${filename} is already in “${folder.name}” with different contents.`);
+      const writer = await handle.createWritable({mode:'exclusive'});
+      try{
+        await writer.write(bytes);
+        await writer.close();
+      }catch(e){
+        await writer.abort().catch(()=>{});
+        throw e;
+      }
+      return `Saved in “${folder.name}” as ${filename}`;
+    });
+  }
+
   // Unified capture + export triggered by the ↓ button.
   // ↓ depends on the page: a memory page exports that memory, your account
   // page exports all your memories, a chat exports ONE / ALL storylines.
@@ -3753,13 +3797,11 @@
 
       if(picks.includes('png') && pngReady){
         setStatus('exporting character .png…','muted');
-        const pngName = await exportCharacterPNG();
-        if(pngName){
-          completed.push(stWantsFile()
-            ? `• ${pngName} — ${CHAR.q.filled.join(', ')}`
-            : '• Character card prepared for SillyTavern.');
-        }else{
-          skipped.push('PNG failed during card generation or download preparation.');
+        try{
+          const result = await exportCharacterPNG();
+          completed.push(`• ${result}`);
+        }catch(e){
+          skipped.push('PNG failed — ' + (e?.message || e));
         }
       }
 
@@ -4971,6 +5013,36 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
     return btoa(s);
   }
 
+  function cardCrushonId(card){
+    const source = card?.data?.extensions?.crushon || card?.extensions?.crushon;
+    if(source?.id) return String(source.id).toLowerCase();
+    const id = String(source?.url || '').match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i);
+    return id ? id[0].toLowerCase() : null;
+  }
+
+  function pngCardCrushonId(bytes){
+    if(!PNG_SIG.every((value, index)=>bytes[index]===value)) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const decoder = new TextDecoder();
+    for(let offset=8; offset+12<=bytes.length;){
+      const size = view.getUint32(offset);
+      const next = offset + 12 + size;
+      if(next > bytes.length) break;
+      if(view.getUint32(offset+4) === 0x74455874){ // tEXt
+        const text = decoder.decode(bytes.subarray(offset+8, next-4));
+        if(text.startsWith('chara\0')){
+          try{
+            const binary = atob(text.slice(6));
+            const card = JSON.parse(decoder.decode(Uint8Array.from(binary, c=>c.charCodeAt(0))));
+            return cardCrushonId(card);
+          }catch(_){ return null; }
+        }
+      }
+      offset = next;
+    }
+    return null;
+  }
+
   function embedCharaChunk(png, jsonStr){
     if(
       !PNG_SIG.every(
@@ -5772,177 +5844,10 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
   }
 
   async function exportCharacterPNG(){
-    closeMenus();
-
-    setStatus(
-      'reading character…',
-      'muted'
-    );
-
-    if(!LITE_BATCH){
-      showPrompt(
-        'Looking up the character…',
-        {
-          ok:false,
-          cancel:false
-        }
-      );
-    }
-
-    try{
-      if(!CHAR){
-        await captureCharacter(
-          s => {
-            if(!LITE_BATCH){
-              updatePrompt(
-                'Looking up the character… ('+s+')',
-                {
-                  ok:false,
-                  cancel:false
-                }
-              );
-            }
-          }
-        );
-      }
-
-      if(!CHAR){
-        if(!LITE_BATCH){
-          updatePrompt(
-            'Could not find character data on this page. Open the character’s profile or a chat with them, then try again.',
-            {
-              cancel:false,
-              okText:'ok',
-              onOK:hidePrompt
-            }
-          );
-        }
-
-        setStatus(
-          'character not found',
-          'warn'
-        );
-
-        return false;
-      }
-
-      const {
-        c,
-        id,
-        source,
-        gate,
-        q
-      } = CHAR;
-
-      if(!gate.allowed){
-        if(!LITE_BATCH){
-          updatePrompt(
-            `Export blocked: ${gate.why}.`,
-            {
-              cancel:false,
-              okText:'ok',
-              onOK:hidePrompt
-            }
-          );
-        }
-
-        setStatus(
-          'export blocked',
-          'warn'
-        );
-
-        return false;
-      }
-
-      if(!q.ok){
-        if(!LITE_BATCH){
-          updatePrompt(
-            `Can't build a character card: ${q.why}.\n\n` +
-            'Open the character’s profile or a chat with them, then try again.',
-            {
-              cancel:false,
-              okText:'ok',
-              onOK:hidePrompt
-            }
-          );
-        }
-
-        setStatus(
-          'no character data',
-          'warn'
-        );
-
-        return false;
-      }
-
-      if(!LITE_BATCH){
-        updatePrompt(
-          `Building card (${gate.why})…`,
-          {
-            ok:false,
-            cancel:false
-          }
-        );
-      }
-
-      const built = await characterPngBytes(
-        {c, id, source},
-        currentAIName(),
-        true
-      );
-      const filename = cardDownloadName(built.name);
-      download(filename, built.bytes, 'image/png');
-
-      if(!LITE_BATCH){
-        updatePrompt(
-          [
-            `Download started for ${filename} — SillyTavern v2 card.`,
-            '',
-            `Included: ${q.filled.join(', ')}.`,
-            q.defHidden
-              ? 'The creator hid this character’s definition on CrushOn, so personality, scenario and example dialogue were not available.'
-              : '',
-            `Source: ${source}.`
-          ]
-            .filter(Boolean)
-            .join('\n'),
-
-          {
-            cancel:false,
-            okText:'ok',
-            onOK:hidePrompt
-          }
-        );
-      }
-
-      setStatus(
-        'exported character .png',
-        'ok'
-      );
-      return filename;
-    }catch(err){
-      if(!LITE_BATCH){
-        updatePrompt(
-          'Character export failed: ' +
-          (
-            err &&
-            err.message ||
-            err
-          ),
-          {
-            cancel:false,
-            okText:'ok',
-            onOK:hidePrompt
-          }
-        );
-      }
-
-      setStatus(
-        'character export failed',
-        'warn'
-      );
-      return false;
-    }
+    const {c, id, source, q} = CHAR;
+    const built = await characterPngBytes({c, id, source}, currentAIName(), true);
+    const result = await saveCharacterCard(built.name, id, built.bytes);
+    return `${result} — ${q.filled.join(', ')}`;
   }
 
   // ---------- CrushOn tRPC + RSC access ----------
