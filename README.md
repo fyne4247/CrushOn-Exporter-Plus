@@ -16,7 +16,7 @@ For just the character card, select **PNG** alone and press **↓**. You get one
 
 In browsers that support choosing a save folder, open **⚙ → Choose PNG save folder…** to save one card per CrushOn ID. The exporter checks the ID inside existing PNG cards in that folder, including cards saved under older filenames. Pick the same folder again after reloading the tab. Without a selected folder, standalone PNGs use your browser’s normal download behavior.
 
-When you select **TXT** or **JSONL**, the chat settings apply.
+When you select **TXT**, **JSONL**, or **CHAT**, the chat settings apply.
 
 | Export | Include branches off (default) | Include branches on |
 | --- | --- | --- |
@@ -30,11 +30,13 @@ For a styled, sanitized transcript, use **⚙ → HTML export (this chat)**. Lin
 
 ## Optional: send straight to SillyTavern
 
-[CrushOn-Exporter-Plus-D2ST.user.js](./CrushOn-Exporter-Plus-D2ST.user.js) is the same exporter with one addition: it can send cards and chats directly into a running SillyTavern instead of (or as well as) saving files. If you don't use SillyTavern, stay with the plain script above. Install one or the other, not both.
+The standard userscript includes the optional connection. If you used the old D2ST edition, disable that entry in your userscript manager and install or update the standard script. You may need to re-enter your address and preferences.
 
-In **⚙ → SILLYTAVERN**, set **Destination** (download only, SillyTavern only, or both), set **SillyTavern address** (default `http://127.0.0.1:8000`), and use **Test SillyTavern connection**. Select **PNG** alone to send just the card to your chosen destination, or turn on **JSONL** as well to include chats.
+Open **⚙ → SILLYTAVERN**, set the address (default `http://127.0.0.1:8000`), and enable the connection. Once the connection check succeeds, two orange buttons appear beside the download formats. **CHAR** sends the character card. **CHAT** sends the selected storyline or branches. Both start off. Your choices are remembered, and you can retry a failed connection from settings.
 
-- The card goes first. SillyTavern reuses an existing card with the same CrushOn ID. Choose **Download only** or **Download + SillyTavern** to save a PNG file as well.
+Every button works independently. For example, select **TXT + CHAR** to download a transcript and send the character card, or select only **CHAT** to send chat history to a character already in SillyTavern.
+
+- When both sends are selected, the card goes first. SillyTavern reuses an existing card with the same CrushOn ID.
 - Each chat is saved under that character with SillyTavern's own `Name - YYYY-MM-DD@HHhMMmSSsMMMms` naming. Branches become `... - Branch #n` chats linked to their parent. Sending the same export again adds nothing.
 - Your active SillyTavern persona name is used for your messages, and `{{user}}`/`{{char}}` are filled in.
 - Memories are not sent; they stay file-only.
