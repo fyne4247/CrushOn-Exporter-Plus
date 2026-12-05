@@ -1698,7 +1698,7 @@
   }
 
   function cardDownloadName(name){
-    return `${safeFilePart(name, 'character')} - ${ts()}.png`;
+    return `${safeFilePart(name, 'character')}.png`;
   }
 
   function isoOrBlank(t){ return t!==null && t!==undefined && Number.isFinite(t) ? new Date(t).toISOString() : ''; }
