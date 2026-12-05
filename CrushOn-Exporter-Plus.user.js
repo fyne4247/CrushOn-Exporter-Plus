@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter v2
 // @namespace    co-export-plus
-// @version      2.8.0
+// @version      2.8.3
 // @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -10,9 +10,11 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_download
+// @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
 // @grant        GM_info
 // @connect      *
+// ==/UserScript==
 
 
 (function () {
@@ -58,6 +60,7 @@
   };
   const sendFormat = key => ST.enabled && ST.connected && EXPORT_FORMATS[key];
   const hasDownloads = () => EXPORT_FORMATS.png || EXPORT_FORMATS.jsonl || EXPORT_FORMATS.txt;
+  const onlyPngDownload = () => EXPORT_FORMATS.png && !EXPORT_FORMATS.jsonl && !EXPORT_FORMATS.txt;
   function routeEntry(entry, format, local, remote){
     if(EXPORT_FORMATS[format]) local.push(entry);
     if(sendFormat(format === 'png' ? 'char' : 'chat')) remote.push(entry);
@@ -101,17 +104,24 @@
         if(ST.connected && generation === ST.generation) stReset();
         reject(new Error(message));
       };
-      if(typeof GM_xmlhttpRequest !== 'function') return reject(new Error('this userscript manager has no GM_xmlhttpRequest'));
+      const request = typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest
+        : typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function' ? GM.xmlHttpRequest.bind(GM)
+        : null;
+      if(!request) return reject(new Error('The exporter needs cross-site request permission. Update the installed userscript, allow its requested permissions, then reload CrushOn.'));
       const h = Object.assign({}, headers || {});
       let data;
       if(json !== undefined){ h['Content-Type'] = 'application/json'; data = JSON.stringify(json); }
       else if(form) data = form;
-      GM_xmlhttpRequest({
+      const options = {
         method, url: ST.url + path, headers: h, data, timeout: 60000,
         onload: r => generation === ST.generation ? resolve(r) : reject(new Error('Connection settings changed')),
         onerror: () => fail('Could not reach SillyTavern at ' + ST.url),
         ontimeout: () => fail('SillyTavern did not answer in time')
-      });
+      };
+      const result = request(options);
+      if(typeof result?.then === 'function'){
+        result.then(response => { if(response) options.onload(response); }, options.onerror);
+      }
     });
   }
   async function stToken(force){
@@ -215,7 +225,7 @@
           chats.push({name: it.name, header, rows: lines.slice(1).map(l => JSON.parse(l)), cm});
         }
       }
-      if(!cards.length && !chats.length) return {text: '', out};
+      if(!cards.length && !chats.length) return stSendReport(out);
 
       updatePrompt('Connecting to SillyTavern…', {ok:false, cancel:false});
       let known = await stLoadCharacters();
@@ -286,14 +296,17 @@
     }catch(e){
       out.failed.push(String(e?.message || e));
     }
+    return stSendReport(out);
+  }
+
+  function stSendReport(out){
     const lines = [];
     if(out.cards || out.cardsHad) lines.push(`SillyTavern: ${out.cards} card${out.cards === 1 ? '' : 's'} added${out.cardsHad ? `, ${out.cardsHad} already there` : ''}.`);
     if(out.chats || out.chatsHad) lines.push(`SillyTavern: ${out.chats} chat${out.chats === 1 ? '' : 's'} added${out.chatsHad ? `, ${out.chatsHad} already there` : ''}.`);
-    if(out.skipped.length) lines.push(`${out.skipped.length} file(s) not sent: ${out.skipped[0]}${out.skipped.length > 1 ? ' …' : ''}`);
+    if(out.skipped.length) lines.push(`${out.skipped.length} file(s) skipped:`, ...out.skipped);
     if(out.failed.length){
       lines.push(`${out.failed.length} problem(s) sending to SillyTavern:`);
-      out.failed.slice(0, 5).forEach(f => lines.push('– ' + f));
-      if(out.failed.length > 5) lines.push(`– …and ${out.failed.length - 5} more`);
+      out.failed.forEach(f => lines.push('– ' + f));
     }
     return {text: lines.join('\n'), out};
   }
@@ -333,7 +346,7 @@
 
   #coPrompt.coFloating{display:none;max-width:460px;width:min(92vw,460px);border-radius:12px;padding:12px 14px;font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,Arial;box-shadow:0 18px 48px #000a}
   #coPrompt .title{font-weight:700;margin:-12px -14px 6px;padding:12px 14px 4px;user-select:none;-webkit-user-select:none}
-  #coPrompt .msg{white-space:pre-wrap;word-break:break-word}
+  #coPrompt .msg{white-space:pre-wrap;word-break:break-word;max-height:55vh;overflow-y:auto}
   #coPrompt .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   #coPrompt button{padding:10px 12px;border-radius:8px;border:1px solid #3a3a3a;background:#1b1b1c;color:#fff;cursor:pointer}
   #coPrompt .accent{border-color:#2e7;background-image:linear-gradient(#1e5,#0a3)}
@@ -1533,7 +1546,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.0'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.3'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2460,7 +2473,10 @@
 
     let stText='';
     if(remote.length) stText=(await stSendEntries(remote)).text;
-    if(hasDownloads()){
+    const standalone = onlyPngDownload();
+    if(standalone && card){
+      cardNote = await saveExportedPng(ctx.aiName, ctx.route.characterId, card.data);
+    }else if(!standalone && hasDownloads()){
       const folder=`${base} - ${safeFilePart(ctx.route.conversationId,'chat')}/`;
       const zip=makeZip([{name:folder+'manifest.json', data:JSON.stringify(manifest, null, 2)}]
         .concat(outputs.map(o=>({name:folder+o.name, data:o.data}))));
@@ -2471,7 +2487,7 @@
     const saved=(kinds ? `a ${kinds} per branch` : 'no chat files')+(card && EXPORT_FORMATS.png ? ', the character .png' : '')+' + manifest.json';
     const lines=[
       `Exported ${tree.branches.length} branch${tree.branches.length===1?'':'es'} (${manifest.counts.nodes} messages in the tree, ${tree.forks.length} fork point${tree.forks.length===1?'':'s'}).`,
-      hasDownloads() ? `Saved one .zip: ${saved}.` : 'Nothing saved to disk (destination: SillyTavern only).',
+      standalone ? '' : hasDownloads() ? `Saved one .zip: ${saved}.` : 'Nothing saved to disk (destination: SillyTavern only).',
       stText,
       tree.foldedRegens ? `${tree.foldedRegens} older regenerated repl${tree.foldedRegens===1?'y':'ies'} ${KEEP_REGENS ? 'kept as swipes' : 'left out (⚙ → Keep regenerations)'}.` : '',
       cardNote,
@@ -2485,8 +2501,7 @@
     });
     if(manifest.warnings.length){
       lines.push('', 'Warnings:');
-      manifest.warnings.slice(0,6).forEach(w=>lines.push('– '+w));
-      if(manifest.warnings.length>6) lines.push(`– …and ${manifest.warnings.length-6} more in manifest.json`);
+      manifest.warnings.forEach(w=>lines.push('– '+w));
     }
     updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
     setStatus(`exported ${tree.branches.length} branches`,'ok');
@@ -2611,6 +2626,7 @@
 
   async function exportAllChats(characterId=null){
     const includeBranches=INCLUDE_BRANCHES;
+    const standalone = !!characterId && onlyPngDownload();
     const includeMemories=!characterId && MASTER_MEMORIES && hasDownloads();
     closeMenus();
     if(noFormatPicked()) return false;
@@ -2625,7 +2641,8 @@
       : await listAllChats(s=>{ updatePrompt(s, cancelBtn); setStatus('bulk: '+s,'muted'); });
     if(list.ok && !list.chats.length){
       setStatus('no chats to export','warn');
-      updatePrompt('CrushOn returned no chats to export.', {okText:'ok', cancel:false, onOK:hidePrompt});
+      const reasons = list.problems.map(p => (p.character_name || p.character_id) + ': ' + (p.error || p.note));
+      updatePrompt(['CrushOn returned no chats to export.', ...reasons].join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
     if(!list.ok){
@@ -2644,7 +2661,7 @@
       (includeBranches ? `Every branch of each ${item} will be saved. ` : `The newest branch of each ${item} will be saved. `)+
       `Allow about ${mins} minute${mins===1?'':'s'} for the export. `+
       (EXPORT_FORMATS.png ? (characterId
-        ? 'The ZIP includes one PNG character card for all storylines, if available. '
+        ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
       (characterId ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
@@ -2747,9 +2764,10 @@
       ...(EXPORT_FORMATS.png ? {cards} : {}),
       chats:chatResults
     };
+    const report=buildIssuesReport({exportedAt, stopped, list, chatResults, cards, memoryPart});
     if(!manifestFiles.length){
       setStatus('bulk export: nothing collected','warn');
-      updatePrompt('Nothing was collected, so nothing was downloaded.'+(failed.length?`\n${failed.length} chat(s) failed, first error: ${failed[0].error}`:''), {okText:'ok', cancel:false, onOK:hidePrompt});
+      updatePrompt(['No chat branches were collected.', report].filter(Boolean).join('\n\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
     let stText='', stProblems=[];
@@ -2757,12 +2775,15 @@
       const sent=await stSendEntries(remote);
       stText=sent.text; stProblems=sent.out.failed;
     }
-    let zip=null;
-    if(hasDownloads()){
+    let zip=null, pngNote='';
+    if(standalone){
+      const card = entries.find(entry => entry.name.endsWith('.png'));
+      pngNote = card ? await saveExportedPng(list.chats[0].characterName, characterId, card.data)
+        : 'PNG skipped — ' + (cards[0]?.why || 'no card available');
+    }else if(hasDownloads()){
       updatePrompt('Packing the .zip…', {ok:false, cancel:false});
       await sleep(50);
       try{
-        const report=buildIssuesReport({exportedAt, stopped, list, chatResults, cards, memoryPart});
         const reports=[{name:root+'manifest.json', data:JSON.stringify(manifest,null,2)}];
         const extra=stProblems.length ? '\n\nSENDING TO SILLYTAVERN\n'+stProblems.map(x=>'- '+x).join('\n')+'\n' : '';
         if(report || extra) reports.push({name:root+'WARNINGS-AND-ERRORS.txt', data:(report||'')+extra});
@@ -2776,17 +2797,15 @@
     const lines=[
       stopped ? `Stopped early. Saved what was collected (${chatResults.length} of ${list.chats.length} chats attempted).` : `Attempted all ${list.chats.length} chats.`,
       foldedRegens ? `${foldedRegens} older regenerated repl${foldedRegens===1?'y':'ies'} ${KEEP_REGENS ? 'kept as swipes' : 'left out'}.` : '',
-      EXPORT_FORMATS.png ? `${cards.filter(c=>c.ok).length} of ${cards.length} character cards saved${cards.some(c=>!c.ok) ? '; see manifest.json → cards for the rest' : ''}.` : '',
+      standalone ? pngNote : EXPORT_FORMATS.png ? `${cards.filter(c=>c.ok).length} of ${cards.length} character cards saved${cards.some(c=>!c.ok) ? '; see manifest.json → cards for the rest' : ''}.` : '',
       `${manifestFiles.length} branches across ${charFolder.size} characters${zip ? ', '+(zip.size>=1048576 ? (Math.round(zip.size/1048576*10)/10)+' MB' : Math.max(1,Math.round(zip.size/1024))+' KB') : ''}.`,
       stText,
-      incomplete.length ? `${incomplete.length} chat(s) came back incomplete; see WARNINGS-AND-ERRORS.txt.` : 'Every exported chat came back complete.',
-      failed.length ? `${failed.length} chat(s) failed; see WARNINGS-AND-ERRORS.txt.` : '',
-      memoryPart && !memoryPart.error ? `${memoryPart.totals.files} of ${memoryPart.totals.attempted} memories saved${memoryPart.totals.failed||memoryPart.totals.incomplete ? `; ${memoryPart.totals.failed} failed, ${memoryPart.totals.incomplete} incomplete (see WARNINGS-AND-ERRORS.txt)` : ''}.` : '',
-      memoryPart?.error ? `Memories could not be listed (${memoryPart.error}); see WARNINGS-AND-ERRORS.txt.` : '',
-      list.problems.length ? `${list.problems.length} listing note(s) in manifest.json → listing.problems.` : ''
+      !incomplete.length && !failed.length ? 'Every exported chat came back complete.' : '',
+      memoryPart && !memoryPart.error ? `${memoryPart.totals.files} of ${memoryPart.totals.attempted} memories saved.` : '',
+      zip && (report || stProblems.length) ? 'Details are in WARNINGS-AND-ERRORS.txt inside the ZIP.' : report
     ].filter(Boolean);
     updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
-    setStatus(`bulk export: ${manifestFiles.length} files`,'ok');
+    setStatus(`bulk export: ${manifestFiles.length} branches`,report || stProblems.length ? 'warn' : 'ok');
     return true;
   }
 
@@ -3647,6 +3666,11 @@
       if(e?.name !== 'AbortError') showPrompt('Could not open a PNG save folder: ' + (e?.message || e),
         {okText:'ok', cancel:false, onOK:hidePrompt});
     }
+  }
+
+  async function saveExportedPng(name, id, bytes){
+    try{ return await saveCharacterCard(name, id, bytes); }
+    catch(e){ return 'PNG save failed: ' + (e?.message || e); }
   }
 
   async function saveCharacterCard(name, id, bytes){

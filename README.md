@@ -12,7 +12,7 @@ On iPhone or iPad, use a Safari extension such as [Userscripts](https://github.c
 
 Open a character chat, select **TXT**, **JSONL**, and/or **PNG** in the floating toolbar, then press **↓**. A *storyline* is a separate chat with the same character.
 
-For just the character card, select **PNG** alone and press **↓**. You get one `.png` with the SillyTavern character JSON embedded. Standalone PNGs use `Character Name - CrushOn ID.png`. PNG-only export skips chat history in both **ONE** and **ALL**, even with **Include branches** on. A character chat address ending in `/chat?from=DETAIL` is enough.
+For just the character card, select **PNG** alone and press **↓**. You get one `.png` with the SillyTavern character JSON embedded. Standalone PNGs use `Character Name - CrushOn ID.png`. PNG-only export skips chat history in both **ONE** and **ALL**, even with **Include branches** on. When PNG is your only download and CHAT is enabled, ONE and ALL still send the selected chats to SillyTavern and save the card as a standalone PNG. A character chat address ending in `/chat?from=DETAIL` is enough.
 
 In browsers that support choosing a save folder, open **⚙ → Choose PNG save folder…** to save one card per CrushOn ID. The exporter checks the ID inside existing PNG cards in that folder, including cards saved under older filenames. Pick the same folder again after reloading the tab. Without a selected folder, standalone PNGs use your browser’s normal download behavior.
 
@@ -25,6 +25,8 @@ When you select **TXT**, **JSONL**, or **CHAT**, the chat settings apply.
 | **⚙ → Master export** | Newest branch of each chat in your Recent list | Every branch of each chat in your Recent list |
 
 **TXT** saves a readable transcript. **JSONL** saves a SillyTavern chat with original timestamps where available. **PNG** saves a SillyTavern V2 character card with the profile fields available to your account. Bulk ZIPs include one PNG per character when available and a `manifest.json` describing the export. **ALL** and **Master export** add `WARNINGS-AND-ERRORS.txt` when there are problems or the export stops early.
+
+When a bulk export produces no ZIP, the result dialog lists the warnings and errors directly. Scroll the message to see all details.
 
 For a styled, sanitized transcript, use **⚙ → HTML export (this chat)**. Linked images may still require internet access.
 
@@ -41,7 +43,7 @@ Every button works independently. For example, select **TXT + CHAR** to download
 - Your active SillyTavern persona name is used for your messages, and `{{user}}`/`{{char}}` are filled in.
 - Memories are not sent; they stay file-only.
 
-It uses SillyTavern's HTTP API through your userscript manager (tested design: Violentmonkey), so it needs `GM_xmlhttpRequest` and works wherever you can open SillyTavern's address from the same browser. SillyTavern with basic auth or user accounts is not supported yet.
+It uses SillyTavern's HTTP API through your userscript manager (tested design: Violentmonkey), so it needs cross-site request permission (`GM_xmlhttpRequest` or `GM.xmlHttpRequest`) and works wherever you can open SillyTavern's address from the same browser. SillyTavern with basic auth or user accounts is not supported yet.
 
 ## Settings and memories
 
