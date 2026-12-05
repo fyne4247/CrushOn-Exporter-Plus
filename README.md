@@ -26,6 +26,8 @@ When you select **TXT**, **JSONL**, or **CHAT**, the chat settings apply.
 
 **TXT** saves a readable transcript. **JSONL** saves a SillyTavern chat with original timestamps where available. **PNG** saves a SillyTavern V2 character card with the profile fields available to your account. Bulk ZIPs include one PNG per character when available and a `manifest.json` describing the export. **ALL** and **Master export** add `WARNINGS-AND-ERRORS.txt` when there are problems or the export stops early.
 
+When a bulk export produces no ZIP, the result dialog lists the warnings and errors directly. Scroll the message to see all details.
+
 For a styled, sanitized transcript, use **⚙ → HTML export (this chat)**. Linked images may still require internet access.
 
 ## Optional: send straight to SillyTavern

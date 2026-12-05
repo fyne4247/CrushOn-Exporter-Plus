@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter v2
 // @namespace    co-export-plus
-// @version      2.8.2
+// @version      2.8.3
 // @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -225,7 +225,7 @@
           chats.push({name: it.name, header, rows: lines.slice(1).map(l => JSON.parse(l)), cm});
         }
       }
-      if(!cards.length && !chats.length) return {text: '', out};
+      if(!cards.length && !chats.length) return stSendReport(out);
 
       updatePrompt('Connecting to SillyTavern…', {ok:false, cancel:false});
       let known = await stLoadCharacters();
@@ -296,14 +296,17 @@
     }catch(e){
       out.failed.push(String(e?.message || e));
     }
+    return stSendReport(out);
+  }
+
+  function stSendReport(out){
     const lines = [];
     if(out.cards || out.cardsHad) lines.push(`SillyTavern: ${out.cards} card${out.cards === 1 ? '' : 's'} added${out.cardsHad ? `, ${out.cardsHad} already there` : ''}.`);
     if(out.chats || out.chatsHad) lines.push(`SillyTavern: ${out.chats} chat${out.chats === 1 ? '' : 's'} added${out.chatsHad ? `, ${out.chatsHad} already there` : ''}.`);
-    if(out.skipped.length) lines.push(`${out.skipped.length} file(s) not sent: ${out.skipped[0]}${out.skipped.length > 1 ? ' …' : ''}`);
+    if(out.skipped.length) lines.push(`${out.skipped.length} file(s) skipped:`, ...out.skipped);
     if(out.failed.length){
       lines.push(`${out.failed.length} problem(s) sending to SillyTavern:`);
-      out.failed.slice(0, 5).forEach(f => lines.push('– ' + f));
-      if(out.failed.length > 5) lines.push(`– …and ${out.failed.length - 5} more`);
+      out.failed.forEach(f => lines.push('– ' + f));
     }
     return {text: lines.join('\n'), out};
   }
@@ -343,7 +346,7 @@
 
   #coPrompt.coFloating{display:none;max-width:460px;width:min(92vw,460px);border-radius:12px;padding:12px 14px;font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,Arial;box-shadow:0 18px 48px #000a}
   #coPrompt .title{font-weight:700;margin:-12px -14px 6px;padding:12px 14px 4px;user-select:none;-webkit-user-select:none}
-  #coPrompt .msg{white-space:pre-wrap;word-break:break-word}
+  #coPrompt .msg{white-space:pre-wrap;word-break:break-word;max-height:55vh;overflow-y:auto}
   #coPrompt .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   #coPrompt button{padding:10px 12px;border-radius:8px;border:1px solid #3a3a3a;background:#1b1b1c;color:#fff;cursor:pointer}
   #coPrompt .accent{border-color:#2e7;background-image:linear-gradient(#1e5,#0a3)}
@@ -1543,7 +1546,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.2'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.3'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2498,8 +2501,7 @@
     });
     if(manifest.warnings.length){
       lines.push('', 'Warnings:');
-      manifest.warnings.slice(0,6).forEach(w=>lines.push('– '+w));
-      if(manifest.warnings.length>6) lines.push(`– …and ${manifest.warnings.length-6} more in manifest.json`);
+      manifest.warnings.forEach(w=>lines.push('– '+w));
     }
     updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
     setStatus(`exported ${tree.branches.length} branches`,'ok');
@@ -2639,7 +2641,8 @@
       : await listAllChats(s=>{ updatePrompt(s, cancelBtn); setStatus('bulk: '+s,'muted'); });
     if(list.ok && !list.chats.length){
       setStatus('no chats to export','warn');
-      updatePrompt('CrushOn returned no chats to export.', {okText:'ok', cancel:false, onOK:hidePrompt});
+      const reasons = list.problems.map(p => (p.character_name || p.character_id) + ': ' + (p.error || p.note));
+      updatePrompt(['CrushOn returned no chats to export.', ...reasons].join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
     if(!list.ok){
@@ -2761,9 +2764,10 @@
       ...(EXPORT_FORMATS.png ? {cards} : {}),
       chats:chatResults
     };
+    const report=buildIssuesReport({exportedAt, stopped, list, chatResults, cards, memoryPart});
     if(!manifestFiles.length){
       setStatus('bulk export: nothing collected','warn');
-      updatePrompt('Nothing was collected, so nothing was downloaded.'+(failed.length?`\n${failed.length} chat(s) failed, first error: ${failed[0].error}`:''), {okText:'ok', cancel:false, onOK:hidePrompt});
+      updatePrompt(['No chat branches were collected.', report].filter(Boolean).join('\n\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
     let stText='', stProblems=[];
@@ -2780,7 +2784,6 @@
       updatePrompt('Packing the .zip…', {ok:false, cancel:false});
       await sleep(50);
       try{
-        const report=buildIssuesReport({exportedAt, stopped, list, chatResults, cards, memoryPart});
         const reports=[{name:root+'manifest.json', data:JSON.stringify(manifest,null,2)}];
         const extra=stProblems.length ? '\n\nSENDING TO SILLYTAVERN\n'+stProblems.map(x=>'- '+x).join('\n')+'\n' : '';
         if(report || extra) reports.push({name:root+'WARNINGS-AND-ERRORS.txt', data:(report||'')+extra});
@@ -2797,14 +2800,12 @@
       standalone ? pngNote : EXPORT_FORMATS.png ? `${cards.filter(c=>c.ok).length} of ${cards.length} character cards saved${cards.some(c=>!c.ok) ? '; see manifest.json → cards for the rest' : ''}.` : '',
       `${manifestFiles.length} branches across ${charFolder.size} characters${zip ? ', '+(zip.size>=1048576 ? (Math.round(zip.size/1048576*10)/10)+' MB' : Math.max(1,Math.round(zip.size/1024))+' KB') : ''}.`,
       stText,
-      incomplete.length ? `${incomplete.length} chat(s) came back incomplete; see WARNINGS-AND-ERRORS.txt.` : 'Every exported chat came back complete.',
-      failed.length ? `${failed.length} chat(s) failed; see WARNINGS-AND-ERRORS.txt.` : '',
-      memoryPart && !memoryPart.error ? `${memoryPart.totals.files} of ${memoryPart.totals.attempted} memories saved${memoryPart.totals.failed||memoryPart.totals.incomplete ? `; ${memoryPart.totals.failed} failed, ${memoryPart.totals.incomplete} incomplete (see WARNINGS-AND-ERRORS.txt)` : ''}.` : '',
-      memoryPart?.error ? `Memories could not be listed (${memoryPart.error}); see WARNINGS-AND-ERRORS.txt.` : '',
-      list.problems.length ? `${list.problems.length} listing note(s) in manifest.json → listing.problems.` : ''
+      !incomplete.length && !failed.length ? 'Every exported chat came back complete.' : '',
+      memoryPart && !memoryPart.error ? `${memoryPart.totals.files} of ${memoryPart.totals.attempted} memories saved.` : '',
+      zip && (report || stProblems.length) ? 'Details are in WARNINGS-AND-ERRORS.txt inside the ZIP.' : report
     ].filter(Boolean);
     updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
-    setStatus(`bulk export: ${manifestFiles.length} files`,'ok');
+    setStatus(`bulk export: ${manifestFiles.length} branches`,report || stProblems.length ? 'warn' : 'ok');
     return true;
   }
 
