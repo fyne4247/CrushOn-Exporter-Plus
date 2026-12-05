@@ -12,7 +12,7 @@ On iPhone or iPad, use a Safari extension such as [Userscripts](https://github.c
 
 Open a character chat, select **TXT**, **JSONL**, and/or **PNG** in the floating toolbar, then press **↓**. A *storyline* is a separate chat with the same character.
 
-For just the character card, select **PNG** alone and press **↓**. You get one `.png` with the SillyTavern character JSON embedded. This skips chat history in both **ONE** and **ALL**, even with **Include branches** on. A character chat address ending in `/chat?from=DETAIL` is enough.
+For just the character card, select **PNG** alone and press **↓**. You get one `.png` with the SillyTavern character JSON embedded. Standalone PNG downloads include the character name and export time in the filename so you can save multiple copies. This skips chat history in both **ONE** and **ALL**, even with **Include branches** on. A character chat address ending in `/chat?from=DETAIL` is enough.
 
 When you select **TXT** or **JSONL**, the chat settings apply.
 
@@ -32,7 +32,7 @@ For a styled, sanitized transcript, use **⚙ → HTML export (this chat)**. Lin
 
 In **⚙ → SILLYTAVERN**, set **Destination** (download only, SillyTavern only, or both), set **SillyTavern address** (default `http://127.0.0.1:8000`), and use **Test SillyTavern connection**. Select **PNG** alone to send just the card to your chosen destination, or turn on **JSONL** as well to include chats.
 
-- The card goes first. A character whose CrushOn ID is already on a card in SillyTavern is skipped, not duplicated.
+- The card goes first. SillyTavern reuses an existing card with the same CrushOn ID. Choose **Download only** or **Download + SillyTavern** to save a PNG file as well.
 - Each chat is saved under that character with SillyTavern's own `Name - YYYY-MM-DD@HHhMMmSSsMMMms` naming. Branches become `... - Branch #n` chats linked to their parent. Sending the same export again adds nothing.
 - Your active SillyTavern persona name is used for your messages, and `{{user}}`/`{{char}}` are filled in.
 - Memories are not sent; they stay file-only.

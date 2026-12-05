@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter v2 (SillyTavern)
 // @namespace    co-export-plus-d2st
-// @version      2.7.5
+// @version      2.7.6
 // @description  CrushOn Exporter v2 plus direct-to-SillyTavern sending of cards and chats. Install this OR the plain exporter, not both.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -1974,6 +1974,10 @@
     return String(s||'').replace(/[\\/:*?"<>|\u0000-\u001f]+/g,'_').replace(/\s+/g,' ').trim().replace(/^\.+/,'').slice(0,48) || fallback;
   }
 
+  function cardDownloadName(name){
+    return `${safeFilePart(name, 'character')} - ${ts()}.png`;
+  }
+
   function isoOrBlank(t){ return t!==null && t!==undefined && Number.isFinite(t) ? new Date(t).toISOString() : ''; }
 
   // CrushOn's "memory" messages (memoryMessages): history CrushOn attaches to
@@ -3098,7 +3102,7 @@
       updatePrompt('Reading the character profile…', {ok:false, cancel:false});
       let c;
       try{ c=await characterPngById(f.characterId, f.charName); }catch(e){ c={ok:false, why:String(e?.message||e)}; }
-      if(c.ok) outputs.push({name:`${safeFilePart(f.charName,'character')}.png`, data:c.bytes, mime:'image/png'});
+      if(c.ok) outputs.push({name:cardDownloadName(c.name), data:c.bytes, mime:'image/png'});
       else cardNote='PNG skipped — '+c.why;
     }
     const wasMulti=MULTI_DOWNLOAD;
@@ -3749,9 +3753,11 @@
 
       if(picks.includes('png') && pngReady){
         setStatus('exporting character .png…','muted');
-        const pngOK = await exportCharacterPNG();
-        if(pngOK){
-          completed.push(`• character .png — ${CHAR.q.filled.join(', ')}`);
+        const pngName = await exportCharacterPNG();
+        if(pngName){
+          completed.push(stWantsFile()
+            ? `• ${pngName} — ${CHAR.q.filled.join(', ')}`
+            : '• Character card prepared for SillyTavern.');
         }else{
           skipped.push('PNG failed during card generation or download preparation.');
         }
@@ -3762,9 +3768,11 @@
       const lines=[];
       if(completed.length){
         const exportedChat = picks.includes('txt') || picks.includes('jsonl');
-        lines.push(exportedChat
-          ? `Exported current chat (${records.length} message${records.length===1?'':'s'}).`
-          : 'Export complete.');
+        if(exportedChat){
+          lines.push(`Exported current chat (${records.length} message${records.length===1?'':'s'}).`);
+        }else if(stWantsFile()){
+          lines.push('Export complete.');
+        }
         if(exportedChat && CAPTURE_SOURCE==='visible DOM'){
           lines.push('⚠ Couldn\'t reach CrushOn\'s chat history, so this export only has the messages currently on screen.');
         }
@@ -3778,6 +3786,7 @@
       }
 
       if(stText){ lines.push('', stText); }
+      if(!stWantsFile()){ lines.push('Local downloads are off (SillyTavern only).'); }
       if(skipped.length){
         lines.push('');
         lines.push(...skipped);
@@ -5881,29 +5890,13 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
         currentAIName(),
         true
       );
-      const card = {name:built.name};
-      const out = built.bytes;
-
-      const safe =
-        card.name
-          .replace(
-            /[^\w\-]+/g,
-            '_'
-          )
-          .slice(0,48)
-        ||
-        'character';
-
-      download(
-        `${safe}.png`,
-        out,
-        'image/png'
-      );
+      const filename = cardDownloadName(built.name);
+      download(filename, built.bytes, 'image/png');
 
       if(!LITE_BATCH){
         updatePrompt(
           [
-            `Saved ${safe}.png — SillyTavern v2 card.`,
+            `Download started for ${filename} — SillyTavern v2 card.`,
             '',
             `Included: ${q.filled.join(', ')}.`,
             q.defHidden
@@ -5926,7 +5919,7 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
         'exported character .png',
         'ok'
       );
-      return true;
+      return filename;
     }catch(err){
       if(!LITE_BATCH){
         updatePrompt(
