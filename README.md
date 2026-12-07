@@ -25,7 +25,7 @@ When you select **TXT**, **JSONL**, or **CHAT**, the chat settings apply.
 | **⚙ → Export selected chats…** | Newest branch of each selected chat | Every branch of each selected chat |
 | **⚙ → Master export** | Newest branch of each chat in your Recent list | Every branch of each chat in your Recent list |
 
-To export a batch, open **⚙ → Export selected chats…**. Check a character to select all their storylines, or expand **Individual chats** to pick specific ones. **Continue** shows the count before you start. The batch uses your toolbar download and SillyTavern send settings and skips account memories.
+To export a batch, open **⚙ → Export selected chats…**. Choose characters from Recent and press **Load chats**. Only those characters’ storyline lists are requested. Their chats start checked. Expand **Individual chats** to narrow your batch. **Continue** shows the count before you start. The batch uses your toolbar download and SillyTavern send settings and skips account memories.
 
 **TXT** saves a readable transcript. **JSONL** saves a SillyTavern chat with original timestamps where available. **PNG** saves a SillyTavern V2 character card with the profile fields available to your account. Bulk ZIPs include one PNG per character when available and a `manifest.json` describing the export. **ALL** and **Master export** add `WARNINGS-AND-ERRORS.txt` when there are problems or the export stops early.
 
