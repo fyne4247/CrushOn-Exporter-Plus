@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter v2
 // @namespace    co-export-plus
-// @version      2.8.3
+// @version      2.9.0
 // @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -347,6 +347,10 @@
   #coPrompt.coFloating{display:none;max-width:460px;width:min(92vw,460px);border-radius:12px;padding:12px 14px;font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,Arial;box-shadow:0 18px 48px #000a}
   #coPrompt .title{font-weight:700;margin:-12px -14px 6px;padding:12px 14px 4px;user-select:none;-webkit-user-select:none}
   #coPrompt .msg{white-space:pre-wrap;word-break:break-word;max-height:55vh;overflow-y:auto}
+  #coPrompt .coPickGroup{border-top:1px solid #444;margin-top:8px;padding:6px 0}
+  #coPrompt .coPickGroup details{margin-left:20px}
+  #coPrompt .coPickGroup label{display:block;padding:3px 0}
+  #coPrompt .coPickGroup summary{cursor:pointer}
   #coPrompt .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   #coPrompt button{padding:10px 12px;border-radius:8px;border:1px solid #3a3a3a;background:#1b1b1c;color:#fff;cursor:pointer}
   #coPrompt .accent{border-color:#2e7;background-image:linear-gradient(#1e5,#0a3)}
@@ -815,6 +819,7 @@
 
     mExp.append(
       (()=>{ const b=mk('Master export: every chat (.zip)', ()=>exportAllChats()); b.id='coMaster'; return b; })(),
+      mk('Export selected chats…', ()=>exportAllChats(null, true)),
       mk('Memories only (.zip)', ()=>exportAllMemories()),
       mk('HTML export (this chat)', exportHTML),
       divider(true),
@@ -1031,6 +1036,7 @@
     $('#coPromptMsg').textContent=message;
     const ok=$('#coPromptOK'), cancel=$('#coPromptCancel'), extra=$('#coPromptExtra');
     const setBtn=(b,on,txt,cls,show=true)=>{ b.onclick=on||(()=>hidePrompt()); b.textContent=txt??b.textContent; b.className=cls||b.className; b.style.display=show?'':'none'; };
+    ok.disabled=false;
     setBtn(ok,opts.onOK,opts.okText??'ok','accent',opts.ok!==false);
     setBtn(cancel,opts.onCancel,opts.cancelText??'Cancel','danger',opts.cancel!==false);
     setBtn(extra,opts.onExtra,opts.extraText??'Start over','neutral',opts.extra===true);
@@ -1546,7 +1552,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.3'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.9.0'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2624,10 +2630,62 @@
     return `CrushOn Exporter — warnings and errors\nExported ${exportedAt} (v${SCRIPT_VERSION})\n\n`+L.join('\n').trim()+'\n';
   }
 
-  async function exportAllChats(characterId=null){
+  function pickBulkChats(chats){
+    return new Promise(resolve=>{
+      showPrompt('Choose characters or individual chats.', {
+        okText:'Continue', onOK:()=>resolve(chats.filter(chat=>selected.has(chat))),
+        onCancel:()=>resolve(null)
+      });
+      const selected=new Set(), groups=new Map();
+      const box=$('#coPromptMsg'), next=$('#coPromptOK');
+      const refresh=()=>{
+        next.disabled=!selected.size;
+        next.textContent='Continue ('+selected.size+')';
+      };
+      for(const chat of chats){
+        if(!groups.has(chat.characterId)) groups.set(chat.characterId, []);
+        groups.get(chat.characterId).push(chat);
+      }
+      for(const [id, group] of groups){
+        const section=el('div',{class:'coPickGroup'});
+        const all=el('input',{type:'checkbox'});
+        const label=el('label');
+        label.append(all, ' '+(group[0].characterName || id)+' ('+group.length+')');
+        const details=el('details'), summary=el('summary',{textContent:'Individual chats'});
+        details.append(summary);
+        const choices=[];
+        for(const chat of group){
+          const check=el('input',{type:'checkbox'}), row=el('label');
+          row.append(check, ' '+(chat.chatName || 'Untitled chat')+' · '+chat.conversationId);
+          details.append(row);
+          choices.push(check);
+          check.onchange=()=>{
+            if(check.checked) selected.add(chat); else selected.delete(chat);
+            const count=choices.filter(c=>c.checked).length;
+            all.checked=count===group.length;
+            all.indeterminate=count>0 && count<group.length;
+            refresh();
+          };
+        }
+        all.onchange=()=>{
+          group.forEach((chat,i)=>{
+            choices[i].checked=all.checked;
+            if(all.checked) selected.add(chat); else selected.delete(chat);
+          });
+          refresh();
+        };
+        section.append(label,details);
+        box.append(section);
+      }
+      refresh();
+      ensureInViewport($('#coPrompt'));
+    });
+  }
+
+  async function exportAllChats(characterId=null, pickChats=false){
     const includeBranches=INCLUDE_BRANCHES;
     const standalone = !!characterId && onlyPngDownload();
-    const includeMemories=!characterId && MASTER_MEMORIES && hasDownloads();
+    const includeMemories=!characterId && !pickChats && MASTER_MEMORIES && hasDownloads();
     closeMenus();
     if(noFormatPicked()) return false;
     PACE.cancelled=false;
@@ -2650,6 +2708,14 @@
       updatePrompt(list.cancelled ? 'Stopped. Nothing was downloaded.' : 'Could not list your chats:\n'+list.error+'\n\nNothing was downloaded.', {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
+    if(pickChats){
+      const chosen=PACE.cancelled ? null : await pickBulkChats(list.chats);
+      if(!chosen?.length){ hidePrompt(); setStatus('selection cancelled','muted'); return false; }
+      list.chats=chosen;
+      const characters=new Set(chosen.map(chat=>chat.characterId));
+      list.characters=characters.size;
+      list.problems=list.problems.filter(problem=>characters.has(problem.character_id));
+    }
     const mins=Math.max(1, Math.round(list.chats.length*2.2/60));
     const count=list.chats.length;
     const item=characterId ? 'storyline' : 'chat';
@@ -2663,13 +2729,13 @@
       (EXPORT_FORMATS.png ? (characterId
         ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
-      (characterId ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
+      (characterId || pickChats ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
       {okText:'Start', cancelText:'Cancel', onOK:()=>resolve(true), onCancel:()=>resolve(false)}));
     if(!go){ hidePrompt(); setStatus('bulk export cancelled','warn'); return false; }
 
     const exportedAt=new Date().toISOString();
-    const root=`${characterId ? safeFilePart(list.chats[0].characterName,'character')+' - storylines' : 'crushon-all-chats'} - ${ts()}/`;
+    const root=`${characterId ? safeFilePart(list.chats[0].characterName,'character')+' - storylines' : pickChats ? 'crushon-selected-chats' : 'crushon-all-chats'} - ${ts()}/`;
     const entries=[], remote=[], manifestFiles=[], chatResults=[], cards=[];
     const charFolder=new Map();
     let done=0, foldedRegens=0;
@@ -2755,7 +2821,7 @@
       exported_at:exportedAt,
       finished:!stopped,
       note:stopped ? 'Stopped by the user before every chat was exported; chats not listed under "chats" were not attempted.' : 'Every listed chat was attempted.',
-      listing:{source:characterId ? 'chat.listConversations' : 'character.queryRecentCharacters + chat.listConversations', characters:list.characters, chats_listed:list.chats.length, problems:list.problems},
+      listing:{...(pickChats ? {selection:'user_selected'} : {}), source:characterId ? 'chat.listConversations' : 'character.queryRecentCharacters + chat.listConversations', characters:list.characters, chats_listed:list.chats.length, problems:list.problems},
       options:{...exportOptions(null), scope:includeBranches ? 'all_branches' : 'newest_branch_per_chat', other_regenerations:foldedRegens},
       totals:{chats_attempted:chatResults.length, chats_failed:failed.length, chats_incomplete:incomplete.length, files:manifestFiles.length,
         ...(EXPORT_FORMATS.png ? {cards:cards.filter(c=>c.ok).length} : {})},
