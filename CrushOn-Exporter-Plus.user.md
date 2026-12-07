@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter v2
 // @namespace    co-export-plus
-// @version      2.8.3
+// @version      2.9.2
 // @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -347,6 +347,13 @@
   #coPrompt.coFloating{display:none;max-width:460px;width:min(92vw,460px);border-radius:12px;padding:12px 14px;font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,Arial;box-shadow:0 18px 48px #000a}
   #coPrompt .title{font-weight:700;margin:-12px -14px 6px;padding:12px 14px 4px;user-select:none;-webkit-user-select:none}
   #coPrompt .msg{white-space:pre-wrap;word-break:break-word;max-height:55vh;overflow-y:auto}
+  #coNativeSelection{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:8px;width:max-content;max-width:95vw;padding:8px 12px;border-radius:10px;background:#222;color:white;font:14px system-ui;box-shadow:0 2px 12px #0008}
+  #coNativeSelection button{background:#47404c;color:white;border-radius:5px;padding:5px 9px}
+  #coNativeSelection button:disabled{opacity:.5}
+  a:has(> .coNativeCheck){position:relative}
+  button.coNativeCheck{position:absolute;top:4px;left:4px;z-index:5;width:22px;height:22px;background:#252525;color:white;border:2px solid white;border-radius:5px;box-shadow:0 1px 4px #000}
+  button.coNativeCheck[aria-checked="true"]{background:#883575}
+  button.coNativeCheck[aria-checked="true"]::after{content:'✓'}
   #coPrompt .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   #coPrompt button{padding:10px 12px;border-radius:8px;border:1px solid #3a3a3a;background:#1b1b1c;color:#fff;cursor:pointer}
   #coPrompt .accent{border-color:#2e7;background-image:linear-gradient(#1e5,#0a3)}
@@ -815,6 +822,7 @@
 
     mExp.append(
       (()=>{ const b=mk('Master export: every chat (.zip)', ()=>exportAllChats()); b.id='coMaster'; return b; })(),
+      mk('Export selected chats…', startNativeSelection),
       mk('Memories only (.zip)', ()=>exportAllMemories()),
       mk('HTML export (this chat)', exportHTML),
       divider(true),
@@ -1031,6 +1039,7 @@
     $('#coPromptMsg').textContent=message;
     const ok=$('#coPromptOK'), cancel=$('#coPromptCancel'), extra=$('#coPromptExtra');
     const setBtn=(b,on,txt,cls,show=true)=>{ b.onclick=on||(()=>hidePrompt()); b.textContent=txt??b.textContent; b.className=cls||b.className; b.style.display=show?'':'none'; };
+    ok.disabled=false;
     setBtn(ok,opts.onOK,opts.okText??'ok','accent',opts.ok!==false);
     setBtn(cancel,opts.onCancel,opts.cancelText??'Cancel','danger',opts.cancel!==false);
     setBtn(extra,opts.onExtra,opts.extraText??'Start over','neutral',opts.extra===true);
@@ -1546,7 +1555,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.3'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.9.2'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2559,7 +2568,7 @@
   async function listAllChats(onStep){
     const rc=await trpcCall('character.queryRecentCharacters', {nsfw:true, locale:(document.documentElement.lang||'en').slice(0,2)||'en'}, 'GET');
     if(!rc.ok) return {ok:false, error:`character.queryRecentCharacters unavailable (${rc.error})`};
-    const chars=Array.isArray(rc.data?.characters) ? rc.data.characters : null;
+    let chars=Array.isArray(rc.data?.characters) ? rc.data.characters.filter(c=>c?.id) : null;
     if(!chars) return {ok:false, error:'character.queryRecentCharacters returned no character list.'};
     const chats=[], problems=[];
     for(let i=0;i<chars.length;i++){
@@ -2569,7 +2578,7 @@
       if(!cid) continue;
       onStep && onStep(`listing chats: character ${i+1} of ${chars.length}…`);
       const lc=await listCharacterChats(cid, cleanAiNameExact(c.name||''));
-      if(!lc.ok){ problems.push({character_id:cid, character_name:c.name||'', error:lc.error}); if(lc.cancelled) break; continue; }
+      if(!lc.ok){ problems.push({character_id:cid, character_name:c.name||'', error:lc.error}); if(lc.cancelled) return {ok:false, cancelled:true}; continue; }
       chats.push(...lc.chats);
       if(typeof c.conversationCount==='number' && c.conversationCount!==lc.count){
         problems.push({character_id:cid, character_name:c.name||'', note:`character says ${c.conversationCount} chats; list returned ${lc.count}`});
@@ -2624,21 +2633,108 @@
     return `CrushOn Exporter — warnings and errors\nExported ${exportedAt} (v${SCRIPT_VERSION})\n\n`+L.join('\n').trim()+'\n';
   }
 
-  async function exportAllChats(characterId=null){
+  function startNativeSelection(){
+    closeMenus();
+    if($('#coNativeSelection') || noFormatPicked()) return;
+    const whole=new Map(), individual=new Map(), excluded=new Set(), names=new Map();
+    const bar=el('div',{id:'coNativeSelection',role:'region','aria-label':'Export selection'});
+    const status=el('span',{'aria-live':'polite'});
+    const start=el('button',{type:'button',textContent:'Export selected'});
+    const cancel=el('button',{type:'button',textContent:'Cancel'});
+    bar.append(status,start,cancel);
+    document.body.append(bar);
+
+    function route(a){
+      if(a.origin!==location.origin) return null;
+      return /^\/character\/([^/]+)\/chat(?:\/([^/]+))?\/?$/.exec(a.pathname);
+    }
+    function draw(){
+      frame=0;
+      const links=document.querySelectorAll('[data-co-drawer-body] a[href*="/chat"]');
+      let found=false;
+      for(const a of links){
+        const match=route(a);
+        if(!match) continue;
+        found=true;
+        const [,cid,id]=match;
+        let button=a.querySelector(':scope > .coNativeCheck');
+        const title=a.innerText.split('\n').map(t=>t.trim()).find(Boolean)||'';
+        if(!id && title) names.set(cid,title);
+        if(!button){
+          button=el('button',{type:'button',class:'coNativeCheck',role:'checkbox'});
+          a.append(button);
+        }
+        const selected=id ? whole.has(cid) ? !excluded.has(cid+'/'+id) : individual.has(id) : whole.has(cid);
+        button.setAttribute('aria-checked',String(selected));
+        const label=id ? 'Select storyline: '+title : 'Select all storylines for '+(names.get(cid)||cid);
+        button.setAttribute('aria-label',label);
+        button.title=label;
+        button.onclick=e=>{
+          e.preventDefault(); e.stopPropagation();
+          if(!id){
+            if(whole.has(cid)) whole.delete(cid);
+            else whole.set(cid,names.get(cid)||cid);
+            for(const [key,chat] of individual) if(chat.characterId===cid) individual.delete(key);
+            for(const key of excluded) if(key.startsWith(cid+'/')) excluded.delete(key);
+          }else if(whole.has(cid)){
+            const key=cid+'/'+id;
+            if(excluded.has(key)) excluded.delete(key); else excluded.add(key);
+          }else if(individual.has(id)) individual.delete(id);
+          else individual.set(id,{characterId:cid,characterName:names.get(cid)||cid,conversationId:id,chatName:title});
+          schedule();
+        };
+      }
+      const msg=whole.size || individual.size
+        ? [whole.size && (whole.size+' whole character(s)'),individual.size && (individual.size+' individual chat(s)'),excluded.size && (excluded.size+' excluded')].filter(Boolean).join(' · ')
+        : found ? 'Check characters or storylines to export.' : 'Open CrushOn’s chat selector to choose chats.';
+      if(status.textContent!==msg) status.textContent=msg;
+      start.disabled=!whole.size && !individual.size;
+    }
+    let frame=0;
+    function schedule(){ if(!frame) frame=requestAnimationFrame(draw); }
+    const observer=new MutationObserver(schedule);
+    observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['href']});
+    function close(){
+      observer.disconnect(); cancelAnimationFrame(frame);
+      document.querySelectorAll('.coNativeCheck').forEach(b=>b.remove());
+      bar.remove();
+    }
+    cancel.onclick=close;
+    start.onclick=()=>{ close(); exportAllChats(null,{whole,individual,excluded}); };
+    draw();
+  }
+
+  async function listNativeSelection(selection,onStep){
+    const chats=[...selection.individual.values()], problems=[];
+    for(const [cid,name] of selection.whole){
+      if(PACE.cancelled) return {ok:false,cancelled:true};
+      onStep('Listing selected character: '+name);
+      const result=await listCharacterChats(cid,name);
+      if(result.cancelled) return result;
+      if(result.ok) chats.push(...result.chats.filter(c=>!selection.excluded.has(cid+'/'+c.conversationId)));
+      else problems.push({character_id:cid,character_name:name,error:result.error});
+    }
+    return {ok:true,chats,characters:new Set(chats.map(c=>c.characterId)).size,problems};
+  }
+
+  async function exportAllChats(characterId=null, pickChats=false){
     const includeBranches=INCLUDE_BRANCHES;
     const standalone = !!characterId && onlyPngDownload();
-    const includeMemories=!characterId && MASTER_MEMORIES && hasDownloads();
+    const includeMemories=!characterId && !pickChats && MASTER_MEMORIES && hasDownloads();
     closeMenus();
     if(noFormatPicked()) return false;
     PACE.cancelled=false;
-    setPace(1500, 1000); // ≈1.5–2.5 s between requests, one at a time
+    if(pickChats) setPace(400, 200);
+    else setPace(1500, 1000);
     const cancelBtn={cancel:true, cancelText:'Stop', ok:false, onCancel:()=>{ PACE.cancelled=true; updatePrompt('Stopping after the current request…',{ok:false,cancel:false}); }};
-    showPrompt('Listing your chats…', cancelBtn);
+    showPrompt(pickChats ? 'Preparing selected chats…' : 'Listing your chats…', cancelBtn);
     setStatus('bulk: listing chats…','muted');
 
+    const onStep=s=>{ updatePrompt(s, cancelBtn); setStatus('bulk: '+s,'muted'); };
     const list=characterId
       ? {...await listCharacterChats(characterId, exportAIName()), characters:1, problems:[]}
-      : await listAllChats(s=>{ updatePrompt(s, cancelBtn); setStatus('bulk: '+s,'muted'); });
+      : pickChats ? await listNativeSelection(pickChats,onStep) : await listAllChats(onStep);
+    if(pickChats && list.cancelled){ hidePrompt(); setStatus('selection cancelled','muted'); return false; }
     if(list.ok && !list.chats.length){
       setStatus('no chats to export','warn');
       const reasons = list.problems.map(p => (p.character_name || p.character_id) + ': ' + (p.error || p.note));
@@ -2663,13 +2759,14 @@
       (EXPORT_FORMATS.png ? (characterId
         ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
-      (characterId ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
+      (characterId || pickChats ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
       {okText:'Start', cancelText:'Cancel', onOK:()=>resolve(true), onCancel:()=>resolve(false)}));
     if(!go){ hidePrompt(); setStatus('bulk export cancelled','warn'); return false; }
 
+    setPace(1500, 1000);
     const exportedAt=new Date().toISOString();
-    const root=`${characterId ? safeFilePart(list.chats[0].characterName,'character')+' - storylines' : 'crushon-all-chats'} - ${ts()}/`;
+    const root=`${characterId ? safeFilePart(list.chats[0].characterName,'character')+' - storylines' : pickChats ? 'crushon-selected-chats' : 'crushon-all-chats'} - ${ts()}/`;
     const entries=[], remote=[], manifestFiles=[], chatResults=[], cards=[];
     const charFolder=new Map();
     let done=0, foldedRegens=0;
@@ -2755,7 +2852,7 @@
       exported_at:exportedAt,
       finished:!stopped,
       note:stopped ? 'Stopped by the user before every chat was exported; chats not listed under "chats" were not attempted.' : 'Every listed chat was attempted.',
-      listing:{source:characterId ? 'chat.listConversations' : 'character.queryRecentCharacters + chat.listConversations', characters:list.characters, chats_listed:list.chats.length, problems:list.problems},
+      listing:{...(pickChats ? {selection:'user_selected'} : {}), source:pickChats ? 'native selector links and selected character storylines' : characterId ? 'chat.listConversations' : 'character.queryRecentCharacters + chat.listConversations', characters:list.characters, chats_listed:list.chats.length, problems:list.problems},
       options:{...exportOptions(null), scope:includeBranches ? 'all_branches' : 'newest_branch_per_chat', other_regenerations:foldedRegens},
       totals:{chats_attempted:chatResults.length, chats_failed:failed.length, chats_incomplete:incomplete.length, files:manifestFiles.length,
         ...(EXPORT_FORMATS.png ? {cards:cards.filter(c=>c.ok).length} : {})},
