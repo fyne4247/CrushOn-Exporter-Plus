@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         CrushOn Exporter v2
+// @name         CrushOn Exporter Plus v3
 // @namespace    co-export-plus
-// @version      2.9.3
-// @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
+// @version      3.0.0
+// @description  Export selected CrushOn chats and character cards, preview SillyTavern updates, and link diverging storylines as branches.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
 // @run-at       document-idle
@@ -24,6 +24,7 @@
   // Older script managers expose synchronous GM_getValue/GM_setValue.
   // Safari Userscripts may provide only asynchronous GM.* methods, so use
   // origin-local storage when those synchronous APIs are absent.
+  // Keep the existing fallback settings when upgrading from v2.
   const CO_STORE_PREFIX = 'co-exporter-v2:';
 
   function coGetValue(key, fallback){
@@ -1749,7 +1750,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.9.3'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.0.0'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };

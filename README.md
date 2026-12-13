@@ -1,8 +1,10 @@
-# CrushOn Exporter Plus
+# CrushOn Exporter Plus v3.0.0
 
 A userscript that backs up [CrushOn.AI](https://crushon.ai/) chats, memories, and character cards for offline reading or import into SillyTavern.
 
 ## Install
+
+**Upgrading from v2?** Replace the code in your existing userscript entry and save. The display name has changed to CrushOn Exporter Plus v3. If your manager installs it separately, disable the old entry so only one exporter runs. Check your output choices before your first export.
 
 Import [CrushOn-Exporter-Plus.user.js](./CrushOn-Exporter-Plus.user.js) into a userscript manager such as Violentmonkey, then reload CrushOn. To install manually, paste the script into a new userscript. To update, replace the contents of the existing entry and save.
 
