@@ -39,11 +39,33 @@ Open **⚙ → SILLYTAVERN**, set the address (default `http://127.0.0.1:8000`),
 Every button works independently. For example, select **TXT + CHAR** to download a transcript and send the character card, or select only **CHAT** to send chat history to a character already in SillyTavern.
 
 - When both sends are selected, the card goes first. SillyTavern reuses an existing card with the same CrushOn ID.
-- Each chat is saved under that character with SillyTavern's own `Name - YYYY-MM-DD@HHhMMmSSsMMMms` naming. Branches become `... - Branch #n` chats linked to their parent. Sending the same export again adds nothing.
+- New chats use SillyTavern’s timestamp naming. Repeat sends use the embedded character, conversation and message IDs, so you can rename a chat in ST.
 - Your active SillyTavern persona name is used for your messages, and `{{user}}`/`{{char}}` are filled in.
 - Memories are not sent; they stay file-only.
 
 It uses SillyTavern's HTTP API through your userscript manager (tested design: Violentmonkey), so it needs cross-site request permission (`GM_xmlhttpRequest` or `GM.xmlHttpRequest`) and works wherever you can open SillyTavern's address from the same browser. SillyTavern with basic auth or user accounts is not supported yet.
+
+### Sync with CHAT
+
+CHAT works independently of any extension or server plugin. Back up your ST chats and close the affected conversations in **every ST tab** before applying changes. Leave the ST server running.
+
+1. Enable **CHAT** and choose ONE, ALL or Master export as usual.
+2. Turn on **⚙ → Preview ST changes only**. The arrow becomes an eye. Run the export to see the proposed changes. Local downloads still run. Preview skips both ST card uploads and chat writes, so a new character needs an existing ST card for a full preview.
+3. Turn preview off and run again to apply. Reloading the page also turns preview off. The first change to an existing chat asks once for the batch. Cancel skips updates to existing chats. New cards and independent new chats can still be added.
+
+| What the exporter finds | Result |
+| --- | --- |
+| Same messages | Skip the chat |
+| Only CrushOn continued | Append to the same file, retaining its original messages, swipes, links, notes and book bindings |
+| ST continued, or the active messages differ after a shared message | Create a separate CrushOn chat and link it from the last shared message |
+| An existing branch already matches more of the conversation | Use that branch for subsequent updates |
+| Incomplete history, unverifiable endpoint or ambiguous match | Report the problem and leave that chat alone |
+
+The new branch starts with the exported CrushOn messages. The exporter leaves the original MemoryBooks and lorebooks in place. It does not copy or roll back books for the child. Installed ST extensions may act when you open the branch. New inactive swipes on already synced messages are not merged. Keep persona names and the Skip “continue” option consistent to avoid apparent differences.
+
+Only complete message-tree captures can be sent. Local downloads remain available for partial captures. Older exports without identifying metadata may be impossible to recognize. A renamed chat with intact IDs can still match. The exporter cannot reconstruct edits or deletions made before it had a record of them.
+
+ST saves a whole chat at a time. The script rereads it before changing it and verifies the saved result. A simultaneous save can still overwrite work. There is no automatic undo. If the child saved but linking failed, retry the same export with the chats closed to repair the link.
 
 ## Settings and memories
 

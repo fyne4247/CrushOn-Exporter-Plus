@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter v2
 // @namespace    co-export-plus
-// @version      2.8.3
+// @version      2.9.0
 // @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -51,6 +51,7 @@
   // Uses SillyTavern's own HTTP API (/csrf-token, /api/characters/import,
   // /api/chats/save), so it needs no file paths, only the ST address.
   // ====================================================================
+  let stPreview=false, stSending=false;
   const ST = {
     url: String(coGetValue('co_st_url', 'http://127.0.0.1:8000') || '').replace(/\/+$/, ''),
     enabled: coGetValue('co_st_enabled', false) === true,
@@ -126,7 +127,9 @@
   }
   async function stToken(force){
     if(ST.token && !force) return ST.token;
+    const generation=ST.generation;
     const r = await stReq('GET', '/csrf-token');
+    if(generation!==ST.generation) throw new Error('Connection settings changed');
     if(r.status !== 200) throw new Error('SillyTavern answered ' + r.status + ' to /csrf-token');
     try{ ST.token = JSON.parse(r.responseText).token; }catch(_){ throw new Error('unexpected reply from /csrf-token'); }
     if(!ST.token) throw new Error('SillyTavern sent no CSRF token');
@@ -134,14 +137,16 @@
   }
   // One authenticated call; refreshes the token once on 403.
   async function stCall(path, {json, form} = {}){
+    const generation=ST.generation;
     for(let attempt = 0; attempt < 2; attempt++){
       const token = await stToken(attempt > 0);
+      if(generation!==ST.generation) throw new Error('Connection settings changed');
       const r = await stReq('POST', path, {json, form, headers: {'X-CSRF-Token': token}});
       if(r.status === 403 && attempt === 0) continue;
       if(ST.connected && (r.status === 401 || r.status === 403)) stReset();
       if(r.status === 403) throw new Error('SillyTavern refused the request (403). If it asks for a login or restricts hosts, see README.');
       if(r.status === 401) throw new Error('SillyTavern wants a login (401). Basic-auth and user-account setups are not supported yet.');
-      if(r.status >= 400) throw new Error('SillyTavern answered ' + r.status + ' to ' + path);
+      if(r.status < 200 || r.status >= 300) throw new Error('SillyTavern answered ' + r.status + ' to ' + path);
       let body = null;
       try{ body = JSON.parse(r.responseText); }catch(_){}
       return body;
@@ -192,7 +197,7 @@
   }
 
   function stExpandMacros(text, user, char){
-    return String(text ?? '').replace(/\{\{\s*user\s*\}\}/gi, user).replace(/\{\{\s*char\s*\}\}/gi, char);
+    return String(text ?? '').replace(/\{\{\s*(user|char)\s*\}\}/gi, (_,key)=>key.toLowerCase()==='user' ? user : char);
   }
 
   async function stLoadCharacters(){
@@ -201,14 +206,214 @@
     const byId = new Map();
     for(const c of list){
       const id = cardCrushonId(c);
-      if(id) byId.set(id, {avatar: c.avatar, name: c.name});
+      if(id) byId.set(id, byId.has(id) ? null : {avatar: c.avatar, name: c.name});
     }
     return byId;
   }
 
+  // Standalone comparison. No browser, network or extension dependencies.
+  const stSource = data => data[0]?.chat_metadata?.crushon;
+  const stId = row => row?.extra?.crushon?.message_id;
+  function stSameRow(a,b){
+    const x=a.extra?.crushon, y=b.extra?.crushon;
+    return !!x && !!y && a.mes===b.mes && a.is_user===b.is_user &&
+      !!a.is_system===!!b.is_system && x.parent_message_id===y.parent_message_id &&
+      (stId(a) ? stId(a)===stId(b) : !stId(b) && x.source==='character_greeting' && x.source===y.source);
+  }
+
+  function stPlan(data, candidates){
+    const cm=stSource(data);
+    if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || cm.complete!==true ||
+       cm.stopped_early || cm.incomplete_ancestry || cm.truncated_tail)
+      throw new Error('Need a complete CrushOn message tree. Save a local JSONL for partial captures.');
+    const ids=new Set();
+    for(let i=1;i<data.length;i++){
+      const row=data[i], id=stId(row);
+      if(typeof row?.mes!=='string' || typeof row.is_user!=='boolean' || row.extra?.crushon?.unknown_role)
+        throw new Error('Unrecognized message format');
+      if(i===1 && !id && row.extra?.crushon?.source==='character_greeting') continue;
+      if(!id || ids.has(id)) throw new Error('Missing or duplicate message ID');
+      ids.add(id);
+    }
+    if(!ids.size) throw new Error('No identified messages');
+    if(!candidates.length) return {action:'create'};
+    const ranked=candidates.map(target=>{
+      const old=target.data, prev=stSource(old);
+      if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id || prev.complete!==true ||
+        (prev.skip_continue!=null && prev.skip_continue!==cm.skip_continue))
+        throw new Error('Different capture settings or incomplete history in '+target.file);
+      let shared=0;
+      while(old[shared+1] && data[shared+1] && stSameRow(old[shared+1],data[shared+1])) shared++;
+      return {target,shared};
+    }).sort((a,b)=>b.shared-a.shared);
+    const exact=ranked.find(m=>m.shared===data.length-1 && m.shared===m.target.data.length-1);
+    if(exact) return {...exact,action:'unchanged'};
+    const best=ranked.filter(m=>m.shared===ranked[0].shared);
+    // A previously created ST-only fork can end exactly at the split.
+    // For bulk trees, a parent resolved in this same send also breaks ties.
+    const preferred=best.filter(m=>m.target.batchBranch && m.target.batchBranch===cm.parent_branch_id);
+    const endpoints=best.filter(m=>m.target.data.length===m.shared+1 && stSource(m.target.data).sync_parent);
+    const choices=preferred.length===1 ? preferred : endpoints.length===1 ? endpoints : best;
+    const {target,shared}=choices[0];
+    if(!shared || !stId(data[shared]) || data[shared].extra.crushon.memory) throw new Error('No verified common message');
+    if(choices.length!==1) throw new Error('Multiple equally close chats. No changes made.');
+    const old=target.data, prev=stSource(old);
+    if(shared===old.length-1){
+      const last=prev.sync_last_id || prev.leaf_message_id;
+      if(!last || last!==stId(old.at(-1)) || (prev.sync_count && prev.sync_count!==shared))
+        throw new Error('Cannot verify the previous endpoint. Check for deleted messages in '+target.file);
+      return {target,shared,action:'append'};
+    }
+    if(shared===data.length-1 && old.slice(shared+1).some(stId))
+      throw new Error('CrushOn history may have been shortened. Check '+target.file);
+    return {target,shared,action:'branch'};
+  }
+
+  // Read raw JSONL. ST's normal chat reader silently skips damaged lines.
+  async function stRead(call,card,file){
+    if(!file || stSafeName(file)!==file || new TextEncoder().encode(file+'.jsonl').length>255)
+      throw new Error('ST filename cannot be addressed safely');
+    const r=await call('/api/chats/export',{avatar_url:card.avatar,file:file+'.jsonl',format:'jsonl',is_group:false});
+    if(typeof r?.result!=='string') throw new Error('Cannot read '+file);
+    let data;
+    try{ data=r.result.trim().split(/\r?\n/).map(line=>JSON.parse(line)); }
+    catch{ throw new Error('Damaged JSONL in '+file+'. Check it in ST.'); }
+    if(!data[0]?.chat_metadata || data.slice(1).some(row=>typeof row?.mes!=='string' || typeof row.is_user!=='boolean'))
+      throw new Error('Invalid chat data in '+file);
+    return data;
+  }
+
+  async function stNames(call,card){
+    const list=await call('/api/characters/chats',{avatar_url:card.avatar,simple:true});
+    if(!Array.isArray(list) || list.some(x=>!x?.file_name?.endsWith('.jsonl'))) throw new Error('Cannot list ST chat files');
+    return new Set(list.map(x=>x.file_name.slice(0,-6)));
+  }
+
+  async function stInventory(call,card){
+    const names=await stNames(call,card);
+    // A newly imported character may not have a chat directory yet.
+    if(!names.size) return {names,entries:[]};
+    const list=await call('/api/characters/chats',{avatar_url:card.avatar,metadata:true});
+    if(!Array.isArray(list) || list.length!==names.size || new Set(list.map(x=>x.file_name)).size!==names.size)
+      throw new Error('Incomplete ST chat listing. Retry when the library is idle.');
+    const entries=[];
+    for(const item of list){
+      const file=item.file_name.slice(0,-6);
+      if(!names.has(file)) throw new Error('ST library changed during lookup');
+      const meta=item.chat_metadata ?? (await stRead(call,card,file))[0].chat_metadata;
+      if(meta.crushon?.kind!=='memory' && meta.crushon?.capture!=='memory' && (meta.crushon || meta.imported_from==='crushon.ai')) entries.push({file,cm:meta.crushon});
+    }
+    return {names,entries};
+  }
+
+  async function stWrite(call,card,file,data,before){
+    if(before){
+      const fresh=await stRead(call,card,file);
+      if(JSON.stringify(fresh)!==JSON.stringify(before)) throw new Error(file+' changed during sync. Retry.');
+    }else{
+      const names=await stNames(call,card);
+      if([...names].some(n=>n.toLowerCase()===file.toLowerCase())) throw new Error('Name already in use. Retry.');
+    }
+    const res=await call('/api/chats/save',{ch_name:card.name,file_name:file,avatar_url:card.avatar,chat:data});
+    if(res?.ok!==true) throw new Error('ST refused to save '+file);
+    if(JSON.stringify(await stRead(call,card,file))!==JSON.stringify(data))
+      throw new Error('Could not verify saved chat '+file+'. Check it in ST.');
+  }
+
+  async function stSyncChat(call,card,ch,persona,library,run){
+    const {cm}=ch;
+    const candidates=[];
+    for(const item of library.entries){
+      if(!item.cm?.chat_id) throw new Error('Unidentified CrushOn chat in ST: '+item.file);
+      if(item.cm.chat_id!==cm.chat_id) continue;
+      if(!item.data){
+        item.data=await stRead(call,card,item.file);
+        item.cm=stSource(item.data);
+      }
+      candidates.push(item);
+    }
+    const header={...ch.header,user_name:persona,character_name:card.name};
+    const rows=ch.rows.map(r=>{
+      const expand=s=>stExpandMacros(s,persona,card.name);
+      const row={...r,name:r.is_user?persona:card.name,mes:expand(r.mes)};
+      if(Array.isArray(r.swipes)) row.swipes=r.swipes.map(expand);
+      return row;
+    });
+    const data=[header,...rows];
+    const {target,shared,action}=stPlan(data,candidates);
+    const sync={sync_count:rows.length,sync_last_id:stId(rows.at(-1))};
+    function approve(item){
+      if(run.preview || item.createdHere) return;
+      if(run.approved===undefined) run.approved=window.confirm(
+        'Update matching ST chats in this export? Close those chats in every ST tab first and keep a backup. This can append messages and add branch links. Cancel skips changes to existing chats.');
+      if(!run.approved) throw new Error('Existing chat updates declined');
+    }
+    async function replace(item,next){
+      approve(item);
+      if(!run.preview) await stWrite(call,card,item.file,next,item.data);
+      item.data=next;
+      item.cm=stSource(next);
+    }
+    async function link(parent,index,child){
+      const row=parent.data[index], branches=row.extra?.branches ?? [];
+      if(!Array.isArray(branches)) throw new Error('Invalid branch list in '+parent.file);
+      if(branches.includes(child)) return false;
+      const next=parent.data.slice();
+      next[index]={...row,extra:{...row.extra,branches:[...branches,child]}};
+      await replace(parent,next);
+      return true;
+    }
+    if(action==='unchanged' || action==='append') target.batchBranch=cm.branch_id;
+    if(action==='unchanged'){
+      const marker=target.cm.sync_parent;
+      if(marker?.child && marker.child===target.data[0].chat_metadata.integrity){
+        const parent=candidates.find(c=>c.file===marker.file && c!==target);
+        if(!parent || !marker.id || stId(parent.data[marker.index])!==marker.id ||
+           stId(target.data[marker.index])!==marker.id)
+          throw new Error('Check the original branch link for '+target.file+'. The parent moved or changed.');
+        if(await link(parent,marker.index,target.file)) return 'Repaired branch link to '+target.file;
+      }
+      return '';
+    }
+    if(action==='append'){
+      const [original]=target.data, meta=original.chat_metadata;
+      const updated={...original,chat_metadata:{...meta,crushon:{...meta.crushon,...sync,leaf_message_id:cm.leaf_message_id}}};
+      await replace(target,[updated,...target.data.slice(1),...rows.slice(shared)]);
+      return 'Appended '+(rows.length-shared)+' messages to '+target.file;
+    }
+    const base=Array.from(stSafeName(card.name)).slice(0,42).join('')+' - '+stStamp(ch.header.create_date || ch.header.chat_metadata.exported_at);
+    let num=target ? Math.max(2,cm.branch_number||2) : 1;
+    let file=num===1?base:base+' - Branch #'+num;
+    while(library.names.has(file)) file=base+(target ? ' - Branch #'+(++num) : ' ('+(++num)+')');
+    const meta={...header.chat_metadata,integrity:crypto.randomUUID(),crushon:{...cm,...sync}};
+    if(target){
+      approve(target);
+      if(!Array.isArray(target.data[shared].extra?.branches ?? [])) throw new Error('Invalid branch list in '+target.file);
+      meta.main_chat=target.data[0].chat_metadata.main_chat || target.file;
+      meta.crushon.sync_parent={file:target.file,index:shared,id:stId(data[shared]),child:meta.integrity};
+    }
+    header.chat_metadata=meta;
+    if(!run.preview) await stWrite(call,card,file,data);
+    library.names.add(file);
+    library.entries.push({file,data,cm:meta.crushon,createdHere:true,batchBranch:cm.branch_id});
+    if(!target) return 'Created '+file;
+    try{ await link(target,shared,file); }
+    catch(e){ throw new Error('Created '+file+' but could not link from '+target.file+'. Retry this export. '+e.message); }
+    return 'Branched '+target.file+' after message '+shared+' → '+file;
+  }
+
   // items: [{name, data}] from any export path. Returns a short text report.
   async function stSendEntries(items){
-    const out = {cards: 0, cardsHad: 0, chats: 0, chatsHad: 0, failed: [], skipped: []};
+    const generation=ST.generation, run={preview:stPreview};
+    const call=async(path,json)=>{
+      if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed. Retry.');
+      const result=await stCall(path,{json});
+      if(ST.generation!==generation) throw new Error('ST connection changed. Retry.');
+      return result;
+    };
+    const out = {preview:run.preview, changes:[], cards: 0, cardsHad: 0, chatsHad: 0, failed: [], skipped: []};
+    if(stSending){ out.failed.push('Another send is running'); return stSendReport(out); }
+    stSending=true;
     try{
       if(!ST.enabled || !ST.connected) throw new Error('SillyTavern disconnected before export');
       const cards = [], chats = [];
@@ -229,16 +434,18 @@
 
       updatePrompt('Connecting to SillyTavern…', {ok:false, cancel:false});
       let known = await stLoadCharacters();
-      const persona = await stPersonaName();
+      const persona = chats.length ? await stPersonaName() : '';
 
       // 1) cards first, so chats have something to attach to
       let done = 0;
       for(const c of cards){
         done++;
-        updatePrompt(`Sending to SillyTavern… card ${done}/${cards.length}`, {ok:false, cancel:false});
+        updatePrompt(`${run.preview?'Previewing':'Sending to'} SillyTavern… card ${done}/${cards.length}`, {ok:false, cancel:false});
         const id = pngCardCrushonId(c.data);
         if(id && known.has(id)){ out.cardsHad++; continue; }
         try{
+          if(run.preview){ out.cards++; continue; }
+          if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed');
           const form = new FormData();
           form.append('avatar', new Blob([c.data], {type: 'image/png'}), stSafeName(c.name.replace(/^.*\//, '')));
           form.append('file_type', 'png');
@@ -250,59 +457,36 @@
       }
 
       // 2) chats, trunk branches before the branches that hang off them
-      chats.sort((a, b) => (a.cm.chat_id || '').localeCompare(b.cm.chat_id || '') || (a.cm.branch_number || 1) - (b.cm.branch_number || 1));
-      const fileOf = new Map();                  // chat_id|branch_id -> ST file name
-      const existing = new Map();                // avatar -> Set(file names)
+      chats.sort((a, b) => String(a.cm.chat_id || '').localeCompare(String(b.cm.chat_id || '')) || (a.cm.branch_number || 1) - (b.cm.branch_number || 1));
+      const libraries=new Map();
       done = 0;
       for(const ch of chats){
         done++;
-        updatePrompt(`Sending to SillyTavern… chat ${done}/${chats.length}`, {ok:false, cancel:false});
+        updatePrompt(`${run.preview?'Previewing':'Sending to'} SillyTavern… chat ${done}/${chats.length}`, {ok:false, cancel:false});
         try{
           const card = known.get(String(ch.cm.character_id || '').toLowerCase());
-          if(!card) throw new Error('no matching character card in SillyTavern (turn CHAR on so the card is sent too)');
-          const created = ch.header.create_date || ch.cm.exported_at || '';
-          const num = ch.cm.branch_number || 1;
-          const key = (ch.cm.chat_id || ch.name) + '|' + (ch.cm.branch_id || num);
-          const file = `${stSafeName(card.name)} - ${stStamp(created)}${num > 1 ? ` - Branch #${num}` : ''}`;
-          fileOf.set(key, file);
-          if(!existing.has(card.avatar)){
-            let names = new Set();
-            try{
-              const r = await stCall('/api/characters/chats', {json: {avatar_url: card.avatar}});
-              if(Array.isArray(r)) r.forEach(x => names.add(String(x.file_name || '').replace(/\.jsonl$/, '')));
-              else if(r && typeof r === 'object') Object.values(r).forEach(x => x && x.file_name && names.add(String(x.file_name).replace(/\.jsonl$/, '')));
-            }catch(_){}
-            existing.set(card.avatar, names);
-          }
-          if(existing.get(card.avatar).has(file)){ out.chatsHad++; continue; }
-
-          const meta = Object.assign({}, ch.header.chat_metadata || {}, {integrity: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random())});
-          const parent = ch.cm.parent_branch_id ? fileOf.get((ch.cm.chat_id || ch.name) + '|' + ch.cm.parent_branch_id) : null;
-          if(parent) meta.main_chat = parent;
-          const header = Object.assign({}, ch.header, {user_name: persona, character_name: card.name, chat_metadata: meta});
-          const rows = ch.rows.map(r => {
-            const m = Object.assign({}, r);
-            m.name = m.is_user ? persona : card.name;
-            m.mes = stExpandMacros(m.mes, persona, card.name);
-            if(Array.isArray(m.swipes)) m.swipes = m.swipes.map(s => stExpandMacros(s, persona, card.name));
-            return m;
-          });
-          const res = await stCall('/api/chats/save', {json: {ch_name: card.name, file_name: file, avatar_url: card.avatar, chat: [header].concat(rows)}});
-          if(!res || res.error) throw new Error('SillyTavern refused the chat (' + (res?.error || 'unknown') + ')');
-          existing.get(card.avatar).add(file);
-          out.chats++;
-        }catch(e){ out.failed.push(ch.name + ': ' + (e?.message || e)); }
+          if(card===null) throw new Error('Multiple ST cards have this CrushOn ID');
+          if(!card) throw new Error(run.preview ? 'Preview requires an existing ST card' : 'No matching ST card. Enable CHAR to send it too.');
+          if(!libraries.has(card.avatar)) libraries.set(card.avatar,await stInventory(call,card));
+          const result=await stSyncChat(call,card,ch,persona,libraries.get(card.avatar),run);
+          if(result) out.changes.push(result);
+          else out.chatsHad++;
+        }catch(e){ libraries.clear(); out.failed.push(ch.name + ': ' + (e?.message || e)); }
       }
     }catch(e){
       out.failed.push(String(e?.message || e));
-    }
+    }finally{ stSending=false; }
     return stSendReport(out);
   }
 
   function stSendReport(out){
     const lines = [];
     if(out.cards || out.cardsHad) lines.push(`SillyTavern: ${out.cards} card${out.cards === 1 ? '' : 's'} added${out.cardsHad ? `, ${out.cardsHad} already there` : ''}.`);
-    if(out.chats || out.chatsHad) lines.push(`SillyTavern: ${out.chats} chat${out.chats === 1 ? '' : 's'} added${out.chatsHad ? `, ${out.chatsHad} already there` : ''}.`);
+    if(out.changes.length || out.chatsHad){
+      lines.push(`ST chats: ${out.changes.length} changes, ${out.chatsHad} unchanged.`);
+      for(const change of out.changes) lines.push(change);
+    }
+    if(out.preview) lines.unshift('PREVIEW ONLY — proposed results. No changes made in ST.');
     if(out.skipped.length) lines.push(`${out.skipped.length} file(s) skipped:`, ...out.skipped);
     if(out.failed.length){
       lines.push(`${out.failed.length} problem(s) sending to SillyTavern:`);
@@ -475,6 +659,11 @@
     if(imgBtn) imgBtn.textContent = 'Restore missing pictures: ' + (IMAGE_FIX_ENABLED ? 'ON' : 'OFF');
     const branchBtn=$('#coToggleBranches');
     if(branchBtn) branchBtn.textContent = 'Include branches: ' + (INCLUDE_BRANCHES ? 'ON' : 'OFF');
+    const previewBtn=$('#coStPreview');
+    if(previewBtn){
+      previewBtn.textContent='Preview ST changes only: '+(stPreview?'ON':'OFF');
+      previewBtn.setAttribute('aria-pressed',String(stPreview));
+    }
     const regBtn=$('#coToggleRegens');
     if(regBtn) regBtn.textContent = 'Keep regenerations: ' + (KEEP_REGENS ? 'ON' : 'OFF');
     const memBtn=$('#coToggleMemories');
@@ -721,9 +910,12 @@
         : 'ONE: export the open storyline. Click for ALL.';
     }
     const go = $('#coGo');
+    const preview=stPreview && (sendFormat('chat') || sendFormat('char'));
+    if(go) go.textContent=preview ? '👁' : '↓';
     if(go) go.title = (isCharacterCardOnlyExport() ? 'Export the character card (.png)'
       : EXPORT_SCOPE==='all' ? 'Export all storylines for this character (.zip)'
       : INCLUDE_BRANCHES ? 'Export all branches of the open storyline (.zip)' : 'Export the visible chat');
+    if(preview && go) go.title='Preview ST changes. Local downloads still run.';
     const master = $('#coMaster');
     if(master) master.textContent = 'Master export: every chat (.zip)';
   }
@@ -821,6 +1013,7 @@
       head('SILLYTAVERN'),
       Object.assign(mk('', stToggle), {id:'coStEnable'}),
       Object.assign(mk('', stAskUrl), {id:'coStUrl'}),
+      toggle('coStPreview','Show proposed ST changes without sending cards or chats. Local downloads still run.',()=>{ stPreview=!stPreview; updateToolsMenuLabels(); updateScopeLabels(); }),
       Object.assign(mk('Test SillyTavern connection', ()=>stTest()), {id:'coStTest'}),
       divider(true),
       head('OPTIONS'),
@@ -971,6 +1164,7 @@
       <div class="coHelpBody">
         <h3>The bar</h3>
         <p><b>PNG · JSONL · TXT</b> pick what gets saved: the character card, a SillyTavern chat file, a plain-text transcript. Green = on. Enable the SillyTavern connection in settings to show orange CHAR and CHAT switches for sending cards and chats. They apply to every export and are remembered.</p>
+        <p><b>CHAT</b> checks complete histories against ST, appends missing replies and creates linked branches for different continuations. Close affected chats in ST before syncing. Use <b>Preview ST changes only</b> in settings to check first. Local downloads still run. Preview resets on reload.</p>
         <p>With only <b>PNG</b> selected on a character page, <b>↓</b> exports one character card with its JSON embedded. Chat and branch settings apply when you select <b>TXT</b> or <b>JSONL</b>.</p>
         <p><b>ONE</b> saves the open storyline. <b>ALL</b> saves every storyline for this character in a .zip. With <b>Include branches</b> off, ONE saves the visible branch and ALL saves the newest branch of each storyline. Turn it on to save every branch of each selected storyline.</p>
         <p>Exports start where the page does: the character's greeting (when CrushOn adds it from the character), then the chat's older messages that CrushOn keeps outside the message tree, then the rest. Works with or without the chat id in the address.</p>
@@ -1546,7 +1740,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.3'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.9.0'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -1692,7 +1886,8 @@
   // or {ok:false, error}.
   async function fetchConversationTree(conversationId, onStep, keepRaw){
     const nodes=new Map(), notes=[], raw=[];
-    let memory=[], pager=null, complete=false, pages=0, server=null;
+    const memory=[], seenMemory=new Map();
+    let pager=null, complete=false, pages=0, server=null;
 
     while(pages<TREE_MAX_PAGES){
       onStep && onStep(`reading message tree, page ${pages+1}…`);
@@ -1722,7 +1917,15 @@
         const id=String(v.id ?? k);
         if(!nodes.has(id)){ nodes.set(id, v); added++; }
       }
-      if(Array.isArray(d.memoryMessages)) memory=memory.concat(d.memoryMessages);
+      if(Array.isArray(d.memoryMessages)){
+        for(const message of d.memoryMessages){
+          // The same attached history can recur on subsequent pages.
+          const id=String(message?.id ?? '');
+          if(id && seenMemory.get(id)===JSON.stringify(message)) continue;
+          if(id) seenMemory.set(id,JSON.stringify(message));
+          memory.push(message);
+        }
+      }
       server={
         hasHistory:d.hasHistory ?? null,
         historyMessageLimit:d.historyMessageLimit ?? null,
@@ -1732,7 +1935,11 @@
       };
 
       const more=d.hasHistory===true || (d.nextCursor!==null && d.nextCursor!==undefined && d.nextCursor!=='');
-      if(!added || !more){ complete=true; break; }
+      if(!more){ complete=true; break; }
+      if(!added){
+        notes.push('CrushOn reported more history but returned no new messages. The capture is incomplete.');
+        break;
+      }
       if(!d.pager || typeof d.pager!=='object'){
         notes.push('CrushOn reported older history but exposed no pager to request it; older messages may be missing.');
         break;
@@ -2358,12 +2565,15 @@
     const now=new Date();
     const dosTime=((now.getHours()<<11)|(now.getMinutes()<<5)|(now.getSeconds()>>1))&0xFFFF;
     const dosDate=(((now.getFullYear()-1980)<<9)|((now.getMonth()+1)<<5)|now.getDate())&0xFFFF;
-    const chunks=[], central=[];
+    const chunks=[], central=[], paths=new Set();
     let offset=0;
     const u16=n=>[n&255,(n>>>8)&255];
     const u32=n=>[n&255,(n>>>8)&255,(n>>>16)&255,(n>>>24)&255];
     for(const e of entries){
+      if(paths.has(e.name)) throw new Error('Duplicate ZIP entry '+e.name+'. Export smaller groups separately.');
+      paths.add(e.name);
       const name=enc.encode(e.name);
+      if(name.length>65535) throw new Error('ZIP entry name too long.');
       const data=typeof e.data==='string' ? enc.encode(e.data) : e.data;
       const crc=crc32(data);
       const local=new Uint8Array([
@@ -2380,6 +2590,7 @@
     }
     if(entries.length>65535 || offset>0xFFFFFFFF) throw new Error('Export too large for a single ZIP file.');
     const cdSize=central.reduce((n,c)=>n+c.length,0);
+    if(offset+cdSize+22>0xFFFFFFFF) throw new Error('ZIP too large. Export smaller groups separately.');
     const end=new Uint8Array([
       ...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(entries.length), ...u16(entries.length),
       ...u32(cdSize), ...u32(offset), ...u16(0)
@@ -2471,8 +2682,8 @@
     }
     if(card) routeEntry(card, 'png', outputs, remote);
 
-    let stText='';
-    if(remote.length) stText=(await stSendEntries(remote)).text;
+    const sent=remote.length ? await stSendEntries(remote) : null;
+    const stText=sent?.text || '';
     const standalone = onlyPngDownload();
     if(standalone && card){
       cardNote = await saveExportedPng(ctx.aiName, ctx.route.characterId, card.data);
@@ -2504,7 +2715,7 @@
       manifest.warnings.forEach(w=>lines.push('– '+w));
     }
     updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
-    setStatus(`exported ${tree.branches.length} branches`,'ok');
+    setStatus(`exported ${tree.branches.length} branches`,sent?.out.failed.length || !manifest.capture.complete ? 'warn' : 'ok');
     return true;
   }
 
@@ -2664,6 +2875,7 @@
         ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
       (characterId ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
+      (sendFormat('chat') || sendFormat('char') ? (stPreview ? 'ST preview only. ' : 'SillyTavern sending is on. ') : '')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
       {okText:'Start', cancelText:'Cancel', onOK:()=>resolve(true), onCancel:()=>resolve(false)}));
     if(!go){ hidePrompt(); setStatus('bulk export cancelled','warn'); return false; }
@@ -2773,7 +2985,9 @@
     let stText='', stProblems=[];
     if(remote.length){
       const sent=await stSendEntries(remote);
-      stText=sent.text; stProblems=sent.out.failed;
+      stText=sent.text;
+      // Keep private ST filenames and server details out of shareable archives.
+      stProblems=sent.out.failed.length ? [sent.out.failed.length+' ST operations need review. See the on-screen report.'] : [];
     }
     let zip=null, pngNote='';
     if(standalone){
@@ -3606,10 +3820,12 @@
             ? ('data:'+type+','+encodeURIComponent(data))
             : URL.createObjectURL(blob);
 
+          const release=()=>{ if(url.startsWith('blob:')) URL.revokeObjectURL(url); };
           GM_download({
             url,
             name,
-            onerror:tryAnchor,
+            onload:release,
+            onerror:()=>{ release(); tryAnchor(); },
             saveAs:true
           });
 
@@ -3864,7 +4080,8 @@
         }
       }
 
-      const stText = remote.length ? (await stSendEntries(remote)).text : '';
+      const sent = remote.length ? await stSendEntries(remote) : null;
+      const stText = sent?.text || '';
       const lines=[];
       if(completed.length || remote.length){
         const exportedChat = picks.includes('txt') || picks.includes('jsonl');
@@ -3895,7 +4112,7 @@
       showPrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       setStatus(
         remote.length ? 'See SillyTavern export results' : completed.length ? 'exported: ' + completed.map(x=>x.replace(/^•\s*/, '')).join(' + ') : 'export failed',
-        completed.length || remote.length ? 'ok' : 'warn'
+        !sent?.out.failed.length && (completed.length || remote.length) ? 'ok' : 'warn'
       );
     }catch(e){
       setStatus('export failed','warn');
