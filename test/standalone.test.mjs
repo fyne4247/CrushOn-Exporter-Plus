@@ -81,6 +81,28 @@ test('retry repairs interrupted parent link',async()=>{
   assert.match((await f.run(chat('ABC'))).text,/Repaired/);
   assert.equal(f.files.size,2);
 });
+test('retry that appends to the child also repairs the interrupted parent link',async()=>{
+  let fail=true;
+  const f=fixture({Parent:chat('ABX')},{intercept(path,json){
+    if(path.endsWith('/save') && json.file_name==='Parent' && fail){fail=false;return {error:true};}
+  }});
+  assert.match((await f.run(chat('ABC'))).text,/could not link/);
+  const child=f.writes[0], result=await f.run(chat('ABCD'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Repaired/);
+  assert.deepEqual(f.files.get('Parent')[2].extra.branches,[child]);
+  assert.equal(f.files.get(child).at(-1).mes,'D');
+});
+test('append stops when the pending parent link still cannot be repaired',async()=>{
+  const f=fixture({Parent:chat('ABX')},{intercept(path,json){
+    if(path.endsWith('/save') && json.file_name==='Parent') return {error:true};
+  }});
+  await f.run(chat('ABC'));
+  const child=f.writes[0], result=await f.run(chat('ABCD'));
+  assert.equal(result.out.failed.length,1);
+  assert.match(result.text,/refused to save Parent/);
+  assert.equal(f.files.get(child).at(-1).mes,'C');
+});
 test('bulk links siblings sharing the same fork point',async()=>{
   const f=fixture();
   const result=await f.run(...['ABC','ABD','ABE'].map((t,i)=>chat(t,{branch_number:i+1,branch_id:'b'+i,parent_branch_id:i?'b0':null})));

@@ -364,23 +364,24 @@
       await replace(parent,next);
       return true;
     }
-    if(action==='unchanged' || action==='append') target.batchBranch=cm.branch_id;
-    if(action==='unchanged'){
+    // A child saved before its parent link failed keeps sync_parent; repair it before reusing the child.
+    async function repairParent(){
       const marker=target.cm.sync_parent;
-      if(marker?.child && marker.child===target.data[0].chat_metadata.integrity){
-        const parent=candidates.find(c=>c.file===marker.file && c!==target);
-        if(!parent || !marker.id || stId(parent.data[marker.index])!==marker.id ||
-           stId(target.data[marker.index])!==marker.id)
-          throw new Error('Check the original branch link for '+target.file+'. The parent moved or changed.');
-        if(await link(parent,marker.index,target.file)) return 'Repaired branch link to '+target.file;
-      }
-      return '';
+      if(!marker?.child || marker.child!==target.data[0].chat_metadata.integrity) return '';
+      const parent=candidates.find(c=>c.file===marker.file && c!==target);
+      if(!parent || !marker.id || stId(parent.data[marker.index])!==marker.id ||
+         stId(target.data[marker.index])!==marker.id)
+        throw new Error('Check the original branch link for '+target.file+'. The parent moved or changed.');
+      return await link(parent,marker.index,target.file) ? 'Repaired branch link to '+target.file : '';
     }
+    if(action==='unchanged' || action==='append') target.batchBranch=cm.branch_id;
+    if(action==='unchanged') return repairParent();
     if(action==='append'){
+      const repaired=await repairParent();
       const [original]=target.data, meta=original.chat_metadata;
       const updated={...original,chat_metadata:{...meta,crushon:{...meta.crushon,...sync,leaf_message_id:cm.leaf_message_id}}};
       await replace(target,[updated,...target.data.slice(1),...rows.slice(shared)]);
-      return 'Appended '+(rows.length-shared)+' messages to '+target.file;
+      return (repaired ? repaired+'. ' : '')+'Appended '+(rows.length-shared)+' messages to '+target.file;
     }
     const base=Array.from(stSafeName(card.name)).slice(0,42).join('')+' - '+stStamp(ch.header.create_date || ch.header.chat_metadata.exported_at);
     let num=target ? Math.max(2,cm.branch_number||2) : 1;
