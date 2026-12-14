@@ -393,9 +393,10 @@
     if(action==='unchanged'){
       const repair=await repairParent();
       if(repair?.warning) run.warnings.push(repair.warning);
-      if(!repair?.added) return '';
+      // Record the finished link even when the parent already had it, e.g. after a failed marker save.
+      if(!repair?.linked) return '';
       await replace(target,markLinked(target));
-      return 'Repaired branch link to '+target.file;
+      return repair.added ? 'Repaired branch link to '+target.file : 'Recorded finished branch link in '+target.file;
     }
     if(action==='append'){
       // Appending to the branch does not need its parent, so a stale parent only warns.

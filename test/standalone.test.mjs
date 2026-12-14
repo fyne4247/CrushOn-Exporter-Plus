@@ -181,6 +181,24 @@ test('pending branch link already present in the parent is not added twice',asyn
   assert.deepEqual(f.files.get('Parent')[2].extra.branches,[child]);
   assert.equal(f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked,true);
 });
+test('retry records the finished link when the parent already links the branch',async()=>{
+  let childSaves=0;
+  const f=fixture({Parent:chat('ABX')},{intercept(path,json){
+    if(path.endsWith('/save') && json.file_name!=='Parent' && ++childSaves===2) return {error:true};
+  }});
+  assert.match((await f.run(chat('ABC'))).text,/could not record the finished link/);
+  const child=f.writes[0];
+  assert.deepEqual(f.files.get('Parent')[2].extra.branches,[child]);
+  assert.equal(f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked,undefined);
+  const retry=await f.run(chat('ABC'));
+  assert.deepEqual([retry.out.failed,retry.out.warnings],[[],[]]);
+  assert.equal(f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked,true);
+  assert.deepEqual(f.files.get('Parent')[2].extra.branches,[child]);
+  f.files.set('Renamed',f.files.get('Parent'));f.files.delete('Parent');
+  const after=await f.run(chat('ABC'));
+  assert.deepEqual([after.out.failed,after.out.warnings,after.out.chatsHad],[[],[],1]);
+  assert.deepEqual(f.writes,[child,'Parent',child]);
+});
 test('bulk links siblings sharing the same fork point',async()=>{
   const f=fixture();
   const result=await f.run(...['ABC','ABD','ABE'].map((t,i)=>chat(t,{branch_number:i+1,branch_id:'b'+i,parent_branch_id:i?'b0':null})));
