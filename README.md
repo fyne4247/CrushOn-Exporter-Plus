@@ -72,7 +72,7 @@ The new branch starts with the exported CrushOn messages. The exporter leaves th
 
 Only complete message-tree captures can be sent. Local downloads remain available for partial captures. Older exports without identifying metadata may be impossible to recognize. A renamed chat with intact IDs can still match. The exporter cannot reconstruct edits or deletions made before it had a record of them.
 
-ST saves a whole chat at a time. The script rereads it before changing it and verifies the saved result. A simultaneous save can still overwrite work. There is no automatic undo. If the child saved but linking failed, retry the same export with the chats closed to repair the link.
+ST saves a whole chat at a time. The script rereads it before changing it and verifies the saved result. A simultaneous save can still overwrite work. There is no automatic undo. If the child saved but linking failed, retry the same export with the chats closed to repair the link. Once the link is in place, the branch no longer depends on the original chat. If the original was renamed, deleted or edited before the link could be repaired, the export reports a warning, adds no link and still updates the branch.
 
 ## Settings and memories
 

@@ -284,15 +284,19 @@
     return data;
   }
 
-  async function stNames(call,card){
+  // ST answers {error:true} both when a character has no chats folder and when listing fails.
+  // newCard: the card was imported in this send and nothing has been saved for it yet, so a
+  // missing folder is expected (/api/characters/import never creates one). Otherwise it is an error.
+  async function stNames(call,card,newCard){
     const list=await call('/api/characters/chats',{avatar_url:card.avatar,simple:true});
+    if(newCard && list?.error===true && Object.keys(list).length===1) return new Set();
     if(!Array.isArray(list) || list.some(x=>!x?.file_name?.endsWith('.jsonl'))) throw new Error('Cannot list ST chat files');
     return new Set(list.map(x=>x.file_name.slice(0,-6)));
   }
 
-  async function stInventory(call,card){
-    const names=await stNames(call,card);
-    // A newly imported character may not have a chat directory yet.
+  async function stInventory(call,card,newCard){
+    const names=await stNames(call,card,newCard);
+    // An empty chats folder, or none yet for a card imported in this send.
     if(!names.size) return {names,entries:[]};
     const list=await call('/api/characters/chats',{avatar_url:card.avatar,metadata:true});
     if(!Array.isArray(list) || list.length!==names.size || new Set(list.map(x=>x.file_name)).size!==names.size)
@@ -307,12 +311,12 @@
     return {names,entries};
   }
 
-  async function stWrite(call,card,file,data,before){
+  async function stWrite(call,card,file,data,before,newCard){
     if(before){
       const fresh=await stRead(call,card,file);
       if(JSON.stringify(fresh)!==JSON.stringify(before)) throw new Error(file+' changed during sync. Retry.');
     }else{
-      const names=await stNames(call,card);
+      const names=await stNames(call,card,newCard);
       if([...names].some(n=>n.toLowerCase()===file.toLowerCase())) throw new Error('Name already in use. Retry.');
     }
     const res=await call('/api/chats/save',{ch_name:card.name,file_name:file,avatar_url:card.avatar,chat:data});
@@ -364,24 +368,43 @@
       await replace(parent,next);
       return true;
     }
-    // A child saved before its parent link failed keeps sync_parent; repair it before reusing the child.
+    // Copy of a child's rows with its parent link recorded as finished.
+    function markLinked(item){
+      const [first]=item.data, meta=first.chat_metadata;
+      const crushon={...meta.crushon,sync_parent:{...meta.crushon.sync_parent,linked:true}};
+      return [{...first,chat_metadata:{...meta,crushon}},...item.data.slice(1)];
+    }
+    // A branch keeps sync_parent pending from its first save until the parent links to it, then
+    // records linked:true and never consults the parent again, so renaming the original chat or
+    // editing it before the fork point later cannot block the branch.
+    // Returns null when nothing is pending. Otherwise {linked, added} or {warning}.
     async function repairParent(){
       const marker=target.cm.sync_parent;
-      if(!marker?.child || marker.child!==target.data[0].chat_metadata.integrity) return '';
+      if(!marker?.child || marker.linked || marker.child!==target.data[0].chat_metadata.integrity) return null;
       const parent=candidates.find(c=>c.file===marker.file && c!==target);
+      // Without a verified fork row, a link could land in the wrong chat or message, so write none.
       if(!parent || !marker.id || stId(parent.data[marker.index])!==marker.id ||
          stId(target.data[marker.index])!==marker.id)
-        throw new Error('Check the original branch link for '+target.file+'. The parent moved or changed.');
-      return await link(parent,marker.index,target.file) ? 'Repaired branch link to '+target.file : '';
+        return {warning:'Could not link '+target.file+' from its original chat '+marker.file+
+          '. The original was renamed or deleted in ST, or a message before the fork point changed. Add the link in ST if you want it.'};
+      return {linked:true,added:await link(parent,marker.index,target.file)};
     }
     if(action==='unchanged' || action==='append') target.batchBranch=cm.branch_id;
-    if(action==='unchanged') return repairParent();
+    if(action==='unchanged'){
+      const repair=await repairParent();
+      if(repair?.warning) run.warnings.push(repair.warning);
+      if(!repair?.added) return '';
+      await replace(target,markLinked(target));
+      return 'Repaired branch link to '+target.file;
+    }
     if(action==='append'){
-      const repaired=await repairParent();
-      const [original]=target.data, meta=original.chat_metadata;
+      // Appending to the branch does not need its parent, so a stale parent only warns.
+      const repair=await repairParent();
+      const [original]=repair?.linked ? markLinked(target) : target.data, meta=original.chat_metadata;
       const updated={...original,chat_metadata:{...meta,crushon:{...meta.crushon,...sync,leaf_message_id:cm.leaf_message_id}}};
       await replace(target,[updated,...target.data.slice(1),...rows.slice(shared)]);
-      return (repaired ? repaired+'. ' : '')+'Appended '+(rows.length-shared)+' messages to '+target.file;
+      if(repair?.warning) run.warnings.push(repair.warning+' New messages were still appended to '+target.file+'.');
+      return (repair?.added ? 'Repaired branch link to '+target.file+'. ' : '')+'Appended '+(rows.length-shared)+' messages to '+target.file;
     }
     const base=Array.from(stSafeName(card.name)).slice(0,42).join('')+' - '+stStamp(ch.header.create_date || ch.header.chat_metadata.exported_at);
     let num=target ? Math.max(2,cm.branch_number||2) : 1;
@@ -395,25 +418,33 @@
       meta.crushon.sync_parent={file:target.file,index:shared,id:stId(data[shared]),child:meta.integrity};
     }
     header.chat_metadata=meta;
-    if(!run.preview) await stWrite(call,card,file,data);
+    if(!run.preview){
+      await stWrite(call,card,file,data,undefined,run.newCards.has(card.avatar));
+      // The chats folder exists now, so a later listing error is a real error.
+      run.newCards.delete(card.avatar);
+    }
     library.names.add(file);
-    library.entries.push({file,data,cm:meta.crushon,createdHere:true,batchBranch:cm.branch_id});
+    const entry={file,data,cm:meta.crushon,createdHere:true,batchBranch:cm.branch_id};
+    library.entries.push(entry);
     if(!target) return 'Created '+file;
     try{ await link(target,shared,file); }
     catch(e){ throw new Error('Created '+file+' but could not link from '+target.file+'. Retry this export. '+e.message); }
+    try{ await replace(entry,markLinked(entry)); }
+    catch(e){ throw new Error('Branched '+target.file+' → '+file+' and linked it, but could not record the finished link in '+file+'. '+e.message); }
     return 'Branched '+target.file+' after message '+shared+' → '+file;
   }
 
   // items: [{name, data}] from any export path. Returns a short text report.
   async function stSendEntries(items){
-    const generation=ST.generation, run={preview:stPreview};
+    // newCards: avatars of cards imported in this send whose chats folder ST has not created yet.
+    const generation=ST.generation, run={preview:stPreview,newCards:new Set(),warnings:[]};
     const call=async(path,json)=>{
       if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed. Retry.');
       const result=await stCall(path,{json});
       if(ST.generation!==generation) throw new Error('ST connection changed. Retry.');
       return result;
     };
-    const out = {preview:run.preview, changes:[], cards: 0, cardsHad: 0, chatsHad: 0, failed: [], skipped: []};
+    const out = {preview:run.preview, changes:[], cards: 0, cardsHad: 0, chatsHad: 0, failed: [], skipped: [], warnings: run.warnings};
     if(stSending){ out.failed.push('Another send is running'); return stSendReport(out); }
     stSending=true;
     try{
@@ -455,6 +486,8 @@
           if(!res || res.error || !res.file_name) throw new Error('SillyTavern could not read the card');
           out.cards++;
           known = await stLoadCharacters();
+          const added = id && known.get(id);
+          if(added && (added.avatar === res.file_name || added.avatar === res.file_name + '.png')) run.newCards.add(added.avatar);
         }catch(e){ out.failed.push(c.name + ': ' + (e?.message || e)); }
       }
 
@@ -469,7 +502,7 @@
           const card = known.get(String(ch.cm.character_id || '').toLowerCase());
           if(card===null) throw new Error('Multiple ST cards have this CrushOn ID');
           if(!card) throw new Error(run.preview ? 'Preview requires an existing ST card' : 'No matching ST card. Enable CHAR to send it too.');
-          if(!libraries.has(card.avatar)) libraries.set(card.avatar,await stInventory(call,card));
+          if(!libraries.has(card.avatar)) libraries.set(card.avatar,await stInventory(call,card,run.newCards.has(card.avatar)));
           const result=await stSyncChat(call,card,ch,persona,libraries.get(card.avatar),run);
           if(result) out.changes.push(result);
           else out.chatsHad++;
@@ -490,6 +523,10 @@
     }
     if(out.preview) lines.unshift('PREVIEW ONLY — proposed results. No changes made in ST.');
     if(out.skipped.length) lines.push(`${out.skipped.length} file(s) skipped:`, ...out.skipped);
+    if(out.warnings?.length){
+      lines.push(`${out.warnings.length} warning(s):`);
+      out.warnings.forEach(w => lines.push('– ' + w));
+    }
     if(out.failed.length){
       lines.push(`${out.failed.length} problem(s) sending to SillyTavern:`);
       out.failed.forEach(f => lines.push('– ' + f));

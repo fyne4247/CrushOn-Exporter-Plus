@@ -13,36 +13,59 @@ function chat(text,opts={}){
 }
 function fixture(initial={},opts={}){
   const files=new Map(Object.entries(initial)), writes=[];
+  // opts.newCard: ST has no card yet; /api/characters/import adds it without a chats folder, as ST does.
+  let imported=false, dir=!opts.newCard;
   const ST={generation:0,connected:true,enabled:true};
   async function api(path,{json}){
     const custom=opts.intercept?.(path,json,files);
     if(custom!==undefined) return custom;
     switch(path){
-      case '/api/characters/all': return Array(opts.cards??1).fill({name:'AI',avatar:'AI.png'});
+      case '/api/characters/all': return opts.newCard && !imported ? [] : Array(opts.cards??1).fill({name:'AI',avatar:'AI.png'});
+      case '/api/characters/import': imported=true; return {file_name:'AI'};
       case '/api/characters/chats':
-        if(!files.size && !json.simple) return {error:true};
+        // Like ST: {error:true} when the character has no chats folder, checked before `simple`.
+        if(!dir) return {error:true};
         return Array.from(files,([file,data])=>({file_name:file+'.jsonl',chat_metadata:json.simple?undefined:data[0].chat_metadata}));
       case '/api/chats/export': return {result:jsonl(files.get(json.file.slice(0,-6)))};
       case '/api/chats/save':
         assert.equal(json.force,undefined);
         writes.push(json.file_name);
+        dir=true;
         files.set(json.file_name,structuredClone(json.chat));
         return {ok:true};
       default: throw Error('Unexpected '+path);
     }
   }
-  const send=new Function('ST','stCall','stPersonaName','cardCrushonId','window','updatePrompt','crypto','stPreview',
-    'let stSending=false;'+sender+'; return stSendEntries;')(ST,api,async()=>'User',()=>'bot',{confirm:()=>opts.approve??true},()=>{},webcrypto,!!opts.preview);
-  return {files,writes,run:(...chats)=>send(chats.map(data=>({name:'story.jsonl',data:jsonl(data)})))};
+  const send=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','window','updatePrompt','crypto','stPreview',
+    'let stSending=false;'+sender+'; return stSendEntries;')(ST,api,async()=>'User',()=>'bot',()=>'bot',{confirm:()=>opts.approve??true},()=>{},webcrypto,!!opts.preview);
+  const items=chats=>chats.map(data=>({name:'story.jsonl',data:jsonl(data)}));
+  return {files,writes,run:(...chats)=>send(items(chats)),
+    withCard:(...chats)=>send([{name:'AI.png',data:new Uint8Array([1])},...items(chats)])};
 }
 
 test('new card without chat directory, repeat and append',async()=>{
-  const f=fixture();
-  assert.deepEqual((await f.run(chat('AB'))).out.failed,[]);
+  const f=fixture({},{newCard:true});
+  const first=await f.withCard(chat('AB'));
+  assert.deepEqual(first.out.failed,[]);
+  assert.equal(first.out.cards,1);
+  assert.equal(f.files.size,1);
   assert.equal((await f.run(chat('AB'))).out.chatsHad,1);
   await f.run(chat('ABC'));
   assert.equal(f.files.size,1);
   assert.equal(f.writes.length,2);
+});
+test('chat listing error for a card not imported in this send makes no writes',async()=>{
+  const f=fixture({},{intercept:p=>p.endsWith('/chats')?{error:true}:undefined});
+  assert.match((await f.run(chat('AB'))).text,/Cannot list ST chat files/);
+  assert.deepEqual(f.writes,[]);
+});
+test('missing chats folder is only accepted until the first chat for a new card is saved',async()=>{
+  const f=fixture({},{newCard:true,intercept:p=>p.endsWith('/chats')?{error:true}:undefined});
+  const result=await f.withCard(chat('AB'),chat('AB',{chat_id:'other'}));
+  assert.equal(result.out.changes.length,1);
+  assert.equal(result.out.failed.length,1);
+  assert.match(result.text,/Cannot list ST chat files/);
+  assert.equal(f.writes.length,1);
 });
 test('append preserves renamed file, settings, books, notes and original swipes',async()=>{
   const old=chat('AB');
@@ -68,9 +91,10 @@ for(const tail of ['AB','ABC']) test('local continuation vs '+tail+' branches on
   assert.equal(data[0].chat_metadata.world_info,undefined);
   assert.deepEqual(f.files.get('Original')[2].extra.branches,['Previous',child]);
   assert.equal(f.files.get('Original').at(-1).mes,'X');
+  assert.equal(data[0].chat_metadata.crushon.sync_parent.linked,true);
   assert.equal((await f.run(chat(tail))).out.chatsHad,1);
   assert.deepEqual((await f.run(chat(tail+'D'))).out.failed,[]);
-  assert.deepEqual(f.writes,[child,'Original',child]);
+  assert.deepEqual(f.writes,[child,'Original',child,child]);
 });
 test('retry repairs interrupted parent link',async()=>{
   let fail=true;
@@ -78,8 +102,10 @@ test('retry repairs interrupted parent link',async()=>{
     if(path.endsWith('/save') && json.file_name==='Parent' && fail){fail=false;return {error:true};}
   }});
   assert.match((await f.run(chat('ABC'))).text,/could not link/);
+  assert.equal(f.files.get(f.writes[0])[0].chat_metadata.crushon.sync_parent.linked,undefined);
   assert.match((await f.run(chat('ABC'))).text,/Repaired/);
   assert.equal(f.files.size,2);
+  assert.equal(f.files.get(f.writes[0])[0].chat_metadata.crushon.sync_parent.linked,true);
 });
 test('retry that appends to the child also repairs the interrupted parent link',async()=>{
   let fail=true;
@@ -92,6 +118,7 @@ test('retry that appends to the child also repairs the interrupted parent link',
   assert.match(result.text,/Repaired/);
   assert.deepEqual(f.files.get('Parent')[2].extra.branches,[child]);
   assert.equal(f.files.get(child).at(-1).mes,'D');
+  assert.equal(f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked,true);
 });
 test('append stops when the pending parent link still cannot be repaired',async()=>{
   const f=fixture({Parent:chat('ABX')},{intercept(path,json){
@@ -102,6 +129,57 @@ test('append stops when the pending parent link still cannot be repaired',async(
   assert.equal(result.out.failed.length,1);
   assert.match(result.text,/refused to save Parent/);
   assert.equal(f.files.get(child).at(-1).mes,'C');
+});
+for(const [change,edit] of [
+  ['renamed',files=>{files.set('Renamed',files.get('Parent'));files.delete('Parent');}],
+  ['deleted',files=>files.delete('Parent')],
+  ['shortened before the fork point',files=>files.get('Parent').splice(1,1)],
+]) test('finished branch link survives the parent being '+change,async()=>{
+  const f=fixture({Parent:chat('ABX')});
+  assert.match((await f.run(chat('ABC'))).text,/Branched/);
+  const child=f.writes[0];
+  assert.equal(f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked,true);
+  edit(f.files);
+  const same=await f.run(chat('ABC'));
+  assert.deepEqual([same.out.failed,same.out.warnings,same.out.chatsHad],[[],[],1]);
+  const result=await f.run(chat('ABCD'));
+  assert.deepEqual([result.out.failed,result.out.warnings],[[],[]]);
+  assert.equal(f.files.get(child).at(-1).mes,'D');
+  assert.deepEqual(f.writes,[child,'Parent',child,child]);
+});
+for(const [change,edit] of [
+  ['renamed',files=>{files.set('Renamed',files.get('Parent'));files.delete('Parent');}],
+  ['deleted',files=>files.delete('Parent')],
+  ['shortened before the fork point',files=>files.get('Parent').splice(1,1)],
+]) test('pending branch link with the parent '+change+' warns, writes no link and still appends',async()=>{
+  const f=fixture({Parent:chat('ABX')});
+  await f.run(chat('ABC'));
+  const child=f.writes[0], marker=f.files.get(child)[0].chat_metadata.crushon.sync_parent;
+  // A branch whose finished link was never recorded, as saved by earlier builds.
+  delete marker.linked;
+  edit(f.files);
+  const parents=JSON.stringify([...f.files].filter(([file])=>file!==child));
+  const same=await f.run(chat('ABC'));
+  assert.deepEqual([same.out.failed,same.out.chatsHad],[[],1]);
+  assert.match(same.text,/1 warning\(s\):\n– Could not link .* from its original chat Parent/);
+  const result=await f.run(chat('ABCD'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.out.warnings[0],/Could not link .*New messages were still appended/);
+  assert.equal(f.files.get(child).at(-1).mes,'D');
+  assert.equal(f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked,undefined);
+  assert.equal(JSON.stringify([...f.files].filter(([file])=>file!==child)),parents);
+  assert.deepEqual(f.writes.slice(3),[child]);
+});
+test('pending branch link already present in the parent is not added twice',async()=>{
+  const f=fixture({Parent:chat('ABX')});
+  await f.run(chat('ABC'));
+  const child=f.writes[0];
+  delete f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked;
+  const result=await f.run(chat('ABCD'));
+  assert.deepEqual([result.out.failed,result.out.warnings],[[],[]]);
+  assert.doesNotMatch(result.text,/Repaired/);
+  assert.deepEqual(f.files.get('Parent')[2].extra.branches,[child]);
+  assert.equal(f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked,true);
 });
 test('bulk links siblings sharing the same fork point',async()=>{
   const f=fixture();
