@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         CrushOn Exporter v2
+// @name         CrushOn Exporter Plus v3
 // @namespace    co-export-plus
-// @version      2.8.3
-// @description  Export chats and SillyTavern cards, restore avatars, calibrate speakers, and safely export HTML.
+// @version      3.0.0
+// @description  Export selected CrushOn chats and character cards, preview SillyTavern updates, and link diverging storylines as branches.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
 // @run-at       document-idle
@@ -24,6 +24,7 @@
   // Older script managers expose synchronous GM_getValue/GM_setValue.
   // Safari Userscripts may provide only asynchronous GM.* methods, so use
   // origin-local storage when those synchronous APIs are absent.
+  // Keep the existing fallback settings when upgrading from v2.
   const CO_STORE_PREFIX = 'co-exporter-v2:';
 
   function coGetValue(key, fallback){
@@ -51,6 +52,7 @@
   // Uses SillyTavern's own HTTP API (/csrf-token, /api/characters/import,
   // /api/chats/save), so it needs no file paths, only the ST address.
   // ====================================================================
+  let stPreview=false, stSending=false;
   const ST = {
     url: String(coGetValue('co_st_url', 'http://127.0.0.1:8000') || '').replace(/\/+$/, ''),
     enabled: coGetValue('co_st_enabled', false) === true,
@@ -126,7 +128,9 @@
   }
   async function stToken(force){
     if(ST.token && !force) return ST.token;
+    const generation=ST.generation;
     const r = await stReq('GET', '/csrf-token');
+    if(generation!==ST.generation) throw new Error('Connection settings changed');
     if(r.status !== 200) throw new Error('SillyTavern answered ' + r.status + ' to /csrf-token');
     try{ ST.token = JSON.parse(r.responseText).token; }catch(_){ throw new Error('unexpected reply from /csrf-token'); }
     if(!ST.token) throw new Error('SillyTavern sent no CSRF token');
@@ -134,14 +138,16 @@
   }
   // One authenticated call; refreshes the token once on 403.
   async function stCall(path, {json, form} = {}){
+    const generation=ST.generation;
     for(let attempt = 0; attempt < 2; attempt++){
       const token = await stToken(attempt > 0);
+      if(generation!==ST.generation) throw new Error('Connection settings changed');
       const r = await stReq('POST', path, {json, form, headers: {'X-CSRF-Token': token}});
       if(r.status === 403 && attempt === 0) continue;
       if(ST.connected && (r.status === 401 || r.status === 403)) stReset();
       if(r.status === 403) throw new Error('SillyTavern refused the request (403). If it asks for a login or restricts hosts, see README.');
       if(r.status === 401) throw new Error('SillyTavern wants a login (401). Basic-auth and user-account setups are not supported yet.');
-      if(r.status >= 400) throw new Error('SillyTavern answered ' + r.status + ' to ' + path);
+      if(r.status < 200 || r.status >= 300) throw new Error('SillyTavern answered ' + r.status + ' to ' + path);
       let body = null;
       try{ body = JSON.parse(r.responseText); }catch(_){}
       return body;
@@ -192,7 +198,7 @@
   }
 
   function stExpandMacros(text, user, char){
-    return String(text ?? '').replace(/\{\{\s*user\s*\}\}/gi, user).replace(/\{\{\s*char\s*\}\}/gi, char);
+    return String(text ?? '').replace(/\{\{\s*(user|char)\s*\}\}/gi, (_,key)=>key.toLowerCase()==='user' ? user : char);
   }
 
   async function stLoadCharacters(){
@@ -201,14 +207,247 @@
     const byId = new Map();
     for(const c of list){
       const id = cardCrushonId(c);
-      if(id) byId.set(id, {avatar: c.avatar, name: c.name});
+      if(id) byId.set(id, byId.has(id) ? null : {avatar: c.avatar, name: c.name});
     }
     return byId;
   }
 
+  // Standalone comparison. No browser, network or extension dependencies.
+  const stSource = data => data[0]?.chat_metadata?.crushon;
+  const stId = row => row?.extra?.crushon?.message_id;
+  function stSameRow(a,b){
+    const x=a.extra?.crushon, y=b.extra?.crushon;
+    return !!x && !!y && a.mes===b.mes && a.is_user===b.is_user &&
+      !!a.is_system===!!b.is_system && x.parent_message_id===y.parent_message_id &&
+      (stId(a) ? stId(a)===stId(b) : !stId(b) && x.source==='character_greeting' && x.source===y.source);
+  }
+
+  function stPlan(data, candidates){
+    const cm=stSource(data);
+    if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || cm.complete!==true ||
+       cm.stopped_early || cm.incomplete_ancestry || cm.truncated_tail)
+      throw new Error('Need a complete CrushOn message tree. Save a local JSONL for partial captures.');
+    const ids=new Set();
+    for(let i=1;i<data.length;i++){
+      const row=data[i], id=stId(row);
+      if(typeof row?.mes!=='string' || typeof row.is_user!=='boolean' || row.extra?.crushon?.unknown_role)
+        throw new Error('Unrecognized message format');
+      if(i===1 && !id && row.extra?.crushon?.source==='character_greeting') continue;
+      if(!id || ids.has(id)) throw new Error('Missing or duplicate message ID');
+      ids.add(id);
+    }
+    if(!ids.size) throw new Error('No identified messages');
+    if(!candidates.length) return {action:'create'};
+    const ranked=candidates.map(target=>{
+      const old=target.data, prev=stSource(old);
+      if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id || prev.complete!==true ||
+        (prev.skip_continue!=null && prev.skip_continue!==cm.skip_continue))
+        throw new Error('Different capture settings or incomplete history in '+target.file);
+      let shared=0;
+      while(old[shared+1] && data[shared+1] && stSameRow(old[shared+1],data[shared+1])) shared++;
+      return {target,shared};
+    }).sort((a,b)=>b.shared-a.shared);
+    const exact=ranked.find(m=>m.shared===data.length-1 && m.shared===m.target.data.length-1);
+    if(exact) return {...exact,action:'unchanged'};
+    const best=ranked.filter(m=>m.shared===ranked[0].shared);
+    // A previously created ST-only fork can end exactly at the split.
+    // For bulk trees, a parent resolved in this same send also breaks ties.
+    const preferred=best.filter(m=>m.target.batchBranch && m.target.batchBranch===cm.parent_branch_id);
+    const endpoints=best.filter(m=>m.target.data.length===m.shared+1 && stSource(m.target.data).sync_parent);
+    const choices=preferred.length===1 ? preferred : endpoints.length===1 ? endpoints : best;
+    const {target,shared}=choices[0];
+    if(!shared || !stId(data[shared]) || data[shared].extra.crushon.memory) throw new Error('No verified common message');
+    if(choices.length!==1) throw new Error('Multiple equally close chats. No changes made.');
+    const old=target.data, prev=stSource(old);
+    if(shared===old.length-1){
+      const last=prev.sync_last_id || prev.leaf_message_id;
+      if(!last || last!==stId(old.at(-1)) || (prev.sync_count && prev.sync_count!==shared))
+        throw new Error('Cannot verify the previous endpoint. Check for deleted messages in '+target.file);
+      return {target,shared,action:'append'};
+    }
+    if(shared===data.length-1 && old.slice(shared+1).some(stId))
+      throw new Error('CrushOn history may have been shortened. Check '+target.file);
+    return {target,shared,action:'branch'};
+  }
+
+  // Read raw JSONL. ST's normal chat reader silently skips damaged lines.
+  async function stRead(call,card,file){
+    if(!file || stSafeName(file)!==file || new TextEncoder().encode(file+'.jsonl').length>255)
+      throw new Error('ST filename cannot be addressed safely');
+    const r=await call('/api/chats/export',{avatar_url:card.avatar,file:file+'.jsonl',format:'jsonl',is_group:false});
+    if(typeof r?.result!=='string') throw new Error('Cannot read '+file);
+    let data;
+    try{ data=r.result.trim().split(/\r?\n/).map(line=>JSON.parse(line)); }
+    catch{ throw new Error('Damaged JSONL in '+file+'. Check it in ST.'); }
+    if(!data[0]?.chat_metadata || data.slice(1).some(row=>typeof row?.mes!=='string' || typeof row.is_user!=='boolean'))
+      throw new Error('Invalid chat data in '+file);
+    return data;
+  }
+
+  // ST answers {error:true} both when a character has no chats folder and when listing fails.
+  // newCard: the card was imported in this send and nothing has been saved for it yet, so a
+  // missing folder is expected (/api/characters/import never creates one). Otherwise it is an error.
+  async function stNames(call,card,newCard){
+    const list=await call('/api/characters/chats',{avatar_url:card.avatar,simple:true});
+    if(newCard && list?.error===true && Object.keys(list).length===1) return new Set();
+    if(!Array.isArray(list) || list.some(x=>!x?.file_name?.endsWith('.jsonl'))) throw new Error('Cannot list ST chat files');
+    return new Set(list.map(x=>x.file_name.slice(0,-6)));
+  }
+
+  async function stInventory(call,card,newCard){
+    const names=await stNames(call,card,newCard);
+    // An empty chats folder, or none yet for a card imported in this send.
+    if(!names.size) return {names,entries:[]};
+    const list=await call('/api/characters/chats',{avatar_url:card.avatar,metadata:true});
+    if(!Array.isArray(list) || list.length!==names.size || new Set(list.map(x=>x.file_name)).size!==names.size)
+      throw new Error('Incomplete ST chat listing. Retry when the library is idle.');
+    const entries=[];
+    for(const item of list){
+      const file=item.file_name.slice(0,-6);
+      if(!names.has(file)) throw new Error('ST library changed during lookup');
+      const meta=item.chat_metadata ?? (await stRead(call,card,file))[0].chat_metadata;
+      if(meta.crushon?.kind!=='memory' && meta.crushon?.capture!=='memory' && (meta.crushon || meta.imported_from==='crushon.ai')) entries.push({file,cm:meta.crushon});
+    }
+    return {names,entries};
+  }
+
+  async function stWrite(call,card,file,data,before,newCard){
+    if(before){
+      const fresh=await stRead(call,card,file);
+      if(JSON.stringify(fresh)!==JSON.stringify(before)) throw new Error(file+' changed during sync. Retry.');
+    }else{
+      const names=await stNames(call,card,newCard);
+      if([...names].some(n=>n.toLowerCase()===file.toLowerCase())) throw new Error('Name already in use. Retry.');
+    }
+    const res=await call('/api/chats/save',{ch_name:card.name,file_name:file,avatar_url:card.avatar,chat:data});
+    if(res?.ok!==true) throw new Error('ST refused to save '+file);
+    if(JSON.stringify(await stRead(call,card,file))!==JSON.stringify(data))
+      throw new Error('Could not verify saved chat '+file+'. Check it in ST.');
+  }
+
+  async function stSyncChat(call,card,ch,persona,library,run){
+    const {cm}=ch;
+    const candidates=[];
+    for(const item of library.entries){
+      if(!item.cm?.chat_id) throw new Error('Unidentified CrushOn chat in ST: '+item.file);
+      if(item.cm.chat_id!==cm.chat_id) continue;
+      if(!item.data){
+        item.data=await stRead(call,card,item.file);
+        item.cm=stSource(item.data);
+      }
+      candidates.push(item);
+    }
+    const header={...ch.header,user_name:persona,character_name:card.name};
+    const rows=ch.rows.map(r=>{
+      const expand=s=>stExpandMacros(s,persona,card.name);
+      const row={...r,name:r.is_user?persona:card.name,mes:expand(r.mes)};
+      if(Array.isArray(r.swipes)) row.swipes=r.swipes.map(expand);
+      return row;
+    });
+    const data=[header,...rows];
+    const {target,shared,action}=stPlan(data,candidates);
+    const sync={sync_count:rows.length,sync_last_id:stId(rows.at(-1))};
+    function approve(item){
+      if(run.preview || item.createdHere) return;
+      if(run.approved===undefined) run.approved=window.confirm(
+        'Update matching ST chats in this export? Close those chats in every ST tab first and keep a backup. This can append messages and add branch links. Cancel skips changes to existing chats.');
+      if(!run.approved) throw new Error('Existing chat updates declined');
+    }
+    async function replace(item,next){
+      approve(item);
+      if(!run.preview) await stWrite(call,card,item.file,next,item.data);
+      item.data=next;
+      item.cm=stSource(next);
+    }
+    async function link(parent,index,child){
+      const row=parent.data[index], branches=row.extra?.branches ?? [];
+      if(!Array.isArray(branches)) throw new Error('Invalid branch list in '+parent.file);
+      if(branches.includes(child)) return false;
+      const next=parent.data.slice();
+      next[index]={...row,extra:{...row.extra,branches:[...branches,child]}};
+      await replace(parent,next);
+      return true;
+    }
+    // Copy of a child's rows with its parent link recorded as finished.
+    function markLinked(item){
+      const [first]=item.data, meta=first.chat_metadata;
+      const crushon={...meta.crushon,sync_parent:{...meta.crushon.sync_parent,linked:true}};
+      return [{...first,chat_metadata:{...meta,crushon}},...item.data.slice(1)];
+    }
+    // A branch keeps sync_parent pending from its first save until the parent links to it, then
+    // records linked:true and never consults the parent again, so renaming the original chat or
+    // editing it before the fork point later cannot block the branch.
+    // Returns null when nothing is pending. Otherwise {linked, added} or {warning}.
+    async function repairParent(){
+      const marker=target.cm.sync_parent;
+      if(!marker?.child || marker.linked || marker.child!==target.data[0].chat_metadata.integrity) return null;
+      const parent=candidates.find(c=>c.file===marker.file && c!==target);
+      // Without a verified fork row, a link could land in the wrong chat or message, so write none.
+      if(!parent || !marker.id || stId(parent.data[marker.index])!==marker.id ||
+         stId(target.data[marker.index])!==marker.id)
+        return {warning:'Could not link '+target.file+' from its original chat '+marker.file+
+          '. The original was renamed or deleted in ST, or a message before the fork point changed. Add the link in ST if you want it.'};
+      return {linked:true,added:await link(parent,marker.index,target.file)};
+    }
+    if(action==='unchanged' || action==='append') target.batchBranch=cm.branch_id;
+    if(action==='unchanged'){
+      const repair=await repairParent();
+      if(repair?.warning) run.warnings.push(repair.warning);
+      // Record the finished link even when the parent already had it, e.g. after a failed marker save.
+      if(!repair?.linked) return '';
+      await replace(target,markLinked(target));
+      return repair.added ? 'Repaired branch link to '+target.file : 'Recorded finished branch link in '+target.file;
+    }
+    if(action==='append'){
+      // Appending to the branch does not need its parent, so a stale parent only warns.
+      const repair=await repairParent();
+      const [original]=repair?.linked ? markLinked(target) : target.data, meta=original.chat_metadata;
+      const updated={...original,chat_metadata:{...meta,crushon:{...meta.crushon,...sync,leaf_message_id:cm.leaf_message_id}}};
+      await replace(target,[updated,...target.data.slice(1),...rows.slice(shared)]);
+      if(repair?.warning) run.warnings.push(repair.warning+' New messages were still appended to '+target.file+'.');
+      return (repair?.added ? 'Repaired branch link to '+target.file+'. ' : '')+'Appended '+(rows.length-shared)+' messages to '+target.file;
+    }
+    const base=Array.from(stSafeName(card.name)).slice(0,42).join('')+' - '+stStamp(ch.header.create_date || ch.header.chat_metadata.exported_at);
+    let num=target ? Math.max(2,cm.branch_number||2) : 1;
+    let file=num===1?base:base+' - Branch #'+num;
+    while(library.names.has(file)) file=base+(target ? ' - Branch #'+(++num) : ' ('+(++num)+')');
+    const meta={...header.chat_metadata,integrity:crypto.randomUUID(),crushon:{...cm,...sync}};
+    if(target){
+      approve(target);
+      if(!Array.isArray(target.data[shared].extra?.branches ?? [])) throw new Error('Invalid branch list in '+target.file);
+      meta.main_chat=target.data[0].chat_metadata.main_chat || target.file;
+      meta.crushon.sync_parent={file:target.file,index:shared,id:stId(data[shared]),child:meta.integrity};
+    }
+    header.chat_metadata=meta;
+    if(!run.preview){
+      await stWrite(call,card,file,data,undefined,run.newCards.has(card.avatar));
+      // The chats folder exists now, so a later listing error is a real error.
+      run.newCards.delete(card.avatar);
+    }
+    library.names.add(file);
+    const entry={file,data,cm:meta.crushon,createdHere:true,batchBranch:cm.branch_id};
+    library.entries.push(entry);
+    if(!target) return 'Created '+file;
+    try{ await link(target,shared,file); }
+    catch(e){ throw new Error('Created '+file+' but could not link from '+target.file+'. Retry this export. '+e.message); }
+    try{ await replace(entry,markLinked(entry)); }
+    catch(e){ throw new Error('Branched '+target.file+' → '+file+' and linked it, but could not record the finished link in '+file+'. '+e.message); }
+    return 'Branched '+target.file+' after message '+shared+' → '+file;
+  }
+
   // items: [{name, data}] from any export path. Returns a short text report.
   async function stSendEntries(items){
-    const out = {cards: 0, cardsHad: 0, chats: 0, chatsHad: 0, failed: [], skipped: []};
+    // newCards: avatars of cards imported in this send whose chats folder ST has not created yet.
+    const generation=ST.generation, run={preview:stPreview,newCards:new Set(),warnings:[]};
+    const call=async(path,json)=>{
+      if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed. Retry.');
+      const result=await stCall(path,{json});
+      if(ST.generation!==generation) throw new Error('ST connection changed. Retry.');
+      return result;
+    };
+    const out = {preview:run.preview, changes:[], cards: 0, cardsHad: 0, chatsHad: 0, failed: [], skipped: [], warnings: run.warnings};
+    if(stSending){ out.failed.push('Another send is running'); return stSendReport(out); }
+    stSending=true;
     try{
       if(!ST.enabled || !ST.connected) throw new Error('SillyTavern disconnected before export');
       const cards = [], chats = [];
@@ -229,16 +468,18 @@
 
       updatePrompt('Connecting to SillyTavern…', {ok:false, cancel:false});
       let known = await stLoadCharacters();
-      const persona = await stPersonaName();
+      const persona = chats.length ? await stPersonaName() : '';
 
       // 1) cards first, so chats have something to attach to
       let done = 0;
       for(const c of cards){
         done++;
-        updatePrompt(`Sending to SillyTavern… card ${done}/${cards.length}`, {ok:false, cancel:false});
+        updatePrompt(`${run.preview?'Previewing':'Sending to'} SillyTavern… card ${done}/${cards.length}`, {ok:false, cancel:false});
         const id = pngCardCrushonId(c.data);
         if(id && known.has(id)){ out.cardsHad++; continue; }
         try{
+          if(run.preview){ out.cards++; continue; }
+          if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed');
           const form = new FormData();
           form.append('avatar', new Blob([c.data], {type: 'image/png'}), stSafeName(c.name.replace(/^.*\//, '')));
           form.append('file_type', 'png');
@@ -246,64 +487,47 @@
           if(!res || res.error || !res.file_name) throw new Error('SillyTavern could not read the card');
           out.cards++;
           known = await stLoadCharacters();
+          const added = id && known.get(id);
+          if(added && (added.avatar === res.file_name || added.avatar === res.file_name + '.png')) run.newCards.add(added.avatar);
         }catch(e){ out.failed.push(c.name + ': ' + (e?.message || e)); }
       }
 
       // 2) chats, trunk branches before the branches that hang off them
-      chats.sort((a, b) => (a.cm.chat_id || '').localeCompare(b.cm.chat_id || '') || (a.cm.branch_number || 1) - (b.cm.branch_number || 1));
-      const fileOf = new Map();                  // chat_id|branch_id -> ST file name
-      const existing = new Map();                // avatar -> Set(file names)
+      chats.sort((a, b) => String(a.cm.chat_id || '').localeCompare(String(b.cm.chat_id || '')) || (a.cm.branch_number || 1) - (b.cm.branch_number || 1));
+      const libraries=new Map();
       done = 0;
       for(const ch of chats){
         done++;
-        updatePrompt(`Sending to SillyTavern… chat ${done}/${chats.length}`, {ok:false, cancel:false});
+        updatePrompt(`${run.preview?'Previewing':'Sending to'} SillyTavern… chat ${done}/${chats.length}`, {ok:false, cancel:false});
         try{
           const card = known.get(String(ch.cm.character_id || '').toLowerCase());
-          if(!card) throw new Error('no matching character card in SillyTavern (turn CHAR on so the card is sent too)');
-          const created = ch.header.create_date || ch.cm.exported_at || '';
-          const num = ch.cm.branch_number || 1;
-          const key = (ch.cm.chat_id || ch.name) + '|' + (ch.cm.branch_id || num);
-          const file = `${stSafeName(card.name)} - ${stStamp(created)}${num > 1 ? ` - Branch #${num}` : ''}`;
-          fileOf.set(key, file);
-          if(!existing.has(card.avatar)){
-            let names = new Set();
-            try{
-              const r = await stCall('/api/characters/chats', {json: {avatar_url: card.avatar}});
-              if(Array.isArray(r)) r.forEach(x => names.add(String(x.file_name || '').replace(/\.jsonl$/, '')));
-              else if(r && typeof r === 'object') Object.values(r).forEach(x => x && x.file_name && names.add(String(x.file_name).replace(/\.jsonl$/, '')));
-            }catch(_){}
-            existing.set(card.avatar, names);
-          }
-          if(existing.get(card.avatar).has(file)){ out.chatsHad++; continue; }
-
-          const meta = Object.assign({}, ch.header.chat_metadata || {}, {integrity: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random())});
-          const parent = ch.cm.parent_branch_id ? fileOf.get((ch.cm.chat_id || ch.name) + '|' + ch.cm.parent_branch_id) : null;
-          if(parent) meta.main_chat = parent;
-          const header = Object.assign({}, ch.header, {user_name: persona, character_name: card.name, chat_metadata: meta});
-          const rows = ch.rows.map(r => {
-            const m = Object.assign({}, r);
-            m.name = m.is_user ? persona : card.name;
-            m.mes = stExpandMacros(m.mes, persona, card.name);
-            if(Array.isArray(m.swipes)) m.swipes = m.swipes.map(s => stExpandMacros(s, persona, card.name));
-            return m;
-          });
-          const res = await stCall('/api/chats/save', {json: {ch_name: card.name, file_name: file, avatar_url: card.avatar, chat: [header].concat(rows)}});
-          if(!res || res.error) throw new Error('SillyTavern refused the chat (' + (res?.error || 'unknown') + ')');
-          existing.get(card.avatar).add(file);
-          out.chats++;
-        }catch(e){ out.failed.push(ch.name + ': ' + (e?.message || e)); }
+          if(card===null) throw new Error('Multiple ST cards have this CrushOn ID');
+          if(!card) throw new Error(run.preview ? 'Preview requires an existing ST card' : 'No matching ST card. Enable CHAR to send it too.');
+          if(!libraries.has(card.avatar)) libraries.set(card.avatar,await stInventory(call,card,run.newCards.has(card.avatar)));
+          const result=await stSyncChat(call,card,ch,persona,libraries.get(card.avatar),run);
+          if(result) out.changes.push(result);
+          else out.chatsHad++;
+        }catch(e){ libraries.clear(); out.failed.push(ch.name + ': ' + (e?.message || e)); }
       }
     }catch(e){
       out.failed.push(String(e?.message || e));
-    }
+    }finally{ stSending=false; }
     return stSendReport(out);
   }
 
   function stSendReport(out){
     const lines = [];
     if(out.cards || out.cardsHad) lines.push(`SillyTavern: ${out.cards} card${out.cards === 1 ? '' : 's'} added${out.cardsHad ? `, ${out.cardsHad} already there` : ''}.`);
-    if(out.chats || out.chatsHad) lines.push(`SillyTavern: ${out.chats} chat${out.chats === 1 ? '' : 's'} added${out.chatsHad ? `, ${out.chatsHad} already there` : ''}.`);
+    if(out.changes.length || out.chatsHad){
+      lines.push(`ST chats: ${out.changes.length} changes, ${out.chatsHad} unchanged.`);
+      for(const change of out.changes) lines.push(change);
+    }
+    if(out.preview) lines.unshift('PREVIEW ONLY — proposed results. No changes made in ST.');
     if(out.skipped.length) lines.push(`${out.skipped.length} file(s) skipped:`, ...out.skipped);
+    if(out.warnings?.length){
+      lines.push(`${out.warnings.length} warning(s):`);
+      out.warnings.forEach(w => lines.push('– ' + w));
+    }
     if(out.failed.length){
       lines.push(`${out.failed.length} problem(s) sending to SillyTavern:`);
       out.failed.forEach(f => lines.push('– ' + f));
@@ -347,6 +571,13 @@
   #coPrompt.coFloating{display:none;max-width:460px;width:min(92vw,460px);border-radius:12px;padding:12px 14px;font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,Arial;box-shadow:0 18px 48px #000a}
   #coPrompt .title{font-weight:700;margin:-12px -14px 6px;padding:12px 14px 4px;user-select:none;-webkit-user-select:none}
   #coPrompt .msg{white-space:pre-wrap;word-break:break-word;max-height:55vh;overflow-y:auto}
+  #coNativeSelection{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;flex-wrap:wrap;align-items:center;gap:8px;width:max-content;box-sizing:border-box;max-width:95vw;padding:8px 12px;border-radius:10px;background:#222;color:white;font:14px system-ui;box-shadow:0 2px 12px #0008}
+  #coNativeSelection button{background:#47404c;color:white;border-radius:5px;padding:5px 9px}
+  #coNativeSelection button:disabled{opacity:.5}
+  a.coNativeStatic{position:relative}
+  button.coNativeCheck{position:absolute;top:4px;left:4px;z-index:5;width:22px;height:22px;background:#252525;color:white;border:2px solid white;border-radius:5px;box-shadow:0 1px 4px #000}
+  button.coNativeCheck[aria-checked="true"]{background:#883575}
+  button.coNativeCheck[aria-checked="true"]::after{content:'✓'}
   #coPrompt .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   #coPrompt button{padding:10px 12px;border-radius:8px;border:1px solid #3a3a3a;background:#1b1b1c;color:#fff;cursor:pointer}
   #coPrompt .accent{border-color:#2e7;background-image:linear-gradient(#1e5,#0a3)}
@@ -475,6 +706,11 @@
     if(imgBtn) imgBtn.textContent = 'Restore missing pictures: ' + (IMAGE_FIX_ENABLED ? 'ON' : 'OFF');
     const branchBtn=$('#coToggleBranches');
     if(branchBtn) branchBtn.textContent = 'Include branches: ' + (INCLUDE_BRANCHES ? 'ON' : 'OFF');
+    const previewBtn=$('#coStPreview');
+    if(previewBtn){
+      previewBtn.textContent='Preview ST changes only: '+(stPreview?'ON':'OFF');
+      previewBtn.setAttribute('aria-pressed',String(stPreview));
+    }
     const regBtn=$('#coToggleRegens');
     if(regBtn) regBtn.textContent = 'Keep regenerations: ' + (KEEP_REGENS ? 'ON' : 'OFF');
     const memBtn=$('#coToggleMemories');
@@ -721,9 +957,12 @@
         : 'ONE: export the open storyline. Click for ALL.';
     }
     const go = $('#coGo');
+    const preview=stPreview && (sendFormat('chat') || sendFormat('char'));
+    if(go) go.textContent=preview ? '👁' : '↓';
     if(go) go.title = (isCharacterCardOnlyExport() ? 'Export the character card (.png)'
       : EXPORT_SCOPE==='all' ? 'Export all storylines for this character (.zip)'
       : INCLUDE_BRANCHES ? 'Export all branches of the open storyline (.zip)' : 'Export the visible chat');
+    if(preview && go) go.title='Preview ST changes. Local downloads still run.';
     const master = $('#coMaster');
     if(master) master.textContent = 'Master export: every chat (.zip)';
   }
@@ -815,12 +1054,14 @@
 
     mExp.append(
       (()=>{ const b=mk('Master export: every chat (.zip)', ()=>exportAllChats()); b.id='coMaster'; return b; })(),
+      mk('Export selected chats…', startNativeSelection),
       mk('Memories only (.zip)', ()=>exportAllMemories()),
       mk('HTML export (this chat)', exportHTML),
       divider(true),
       head('SILLYTAVERN'),
       Object.assign(mk('', stToggle), {id:'coStEnable'}),
       Object.assign(mk('', stAskUrl), {id:'coStUrl'}),
+      toggle('coStPreview','Show proposed ST changes without sending cards or chats. Local downloads still run.',()=>{ stPreview=!stPreview; updateToolsMenuLabels(); updateScopeLabels(); }),
       Object.assign(mk('Test SillyTavern connection', ()=>stTest()), {id:'coStTest'}),
       divider(true),
       head('OPTIONS'),
@@ -971,6 +1212,7 @@
       <div class="coHelpBody">
         <h3>The bar</h3>
         <p><b>PNG · JSONL · TXT</b> pick what gets saved: the character card, a SillyTavern chat file, a plain-text transcript. Green = on. Enable the SillyTavern connection in settings to show orange CHAR and CHAT switches for sending cards and chats. They apply to every export and are remembered.</p>
+        <p><b>CHAT</b> checks complete histories against ST, appends missing replies and creates linked branches for different continuations. Close affected chats in ST before syncing. Use <b>Preview ST changes only</b> in settings to check first. Local downloads still run. Preview resets on reload.</p>
         <p>With only <b>PNG</b> selected on a character page, <b>↓</b> exports one character card with its JSON embedded. Chat and branch settings apply when you select <b>TXT</b> or <b>JSONL</b>.</p>
         <p><b>ONE</b> saves the open storyline. <b>ALL</b> saves every storyline for this character in a .zip. With <b>Include branches</b> off, ONE saves the visible branch and ALL saves the newest branch of each storyline. Turn it on to save every branch of each selected storyline.</p>
         <p>Exports start where the page does: the character's greeting (when CrushOn adds it from the character), then the chat's older messages that CrushOn keeps outside the message tree, then the rest. Works with or without the chat id in the address.</p>
@@ -979,6 +1221,7 @@
 
         <h3>Export</h3>
         <p><b>Memories:</b> on a memory's page (crushon.ai/memory/…), <b>↓</b> saves that memory. On your account page, <b>↓</b> saves all your memories (private, public and unlisted) as one .zip, a folder per character. CrushOn keeps at most 100 messages per memory; when it lists more for one (say 544), the rest isn't stored, so the file is marked incomplete and keeps CrushOn's summary of it.</p>
+        <p><b>Export selected chats…</b> adds checkboxes to CrushOn chat links. Select a character for all its storylines, uncheck any exceptions, or select individual chats across characters. Export selected uses the toolbar formats, ST preview and branch settings. Account memories are excluded.</p>
         <p><b>Master export</b> saves every chat in your Recent list into one .zip, a folder per character: every branch of each chat with <b>Include branches</b> on, or each chat's newest branch with it off. Your memories are added in a Memories/ folder beside Chats/ (turn that off with ⚙ → Include memories in Master export, or save only memories with ⚙ → Memories only), and WARNINGS-AND-ERRORS.txt is included when there are export problems. It asks CrushOn for one thing every ~2 s, so a big account takes several minutes. Keep the tab open. You can stop at any time and keep what was collected. Use a computer; phones can run out of memory.</p>
         <p><b>HTML export (this chat)</b> saves the chat on screen as a styled page for offline reading.</p>
 
@@ -1546,7 +1789,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '2.8.3'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.0.0'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -1692,7 +1935,8 @@
   // or {ok:false, error}.
   async function fetchConversationTree(conversationId, onStep, keepRaw){
     const nodes=new Map(), notes=[], raw=[];
-    let memory=[], pager=null, complete=false, pages=0, server=null;
+    const memory=[], seenMemory=new Map();
+    let pager=null, complete=false, pages=0, server=null;
 
     while(pages<TREE_MAX_PAGES){
       onStep && onStep(`reading message tree, page ${pages+1}…`);
@@ -1722,7 +1966,15 @@
         const id=String(v.id ?? k);
         if(!nodes.has(id)){ nodes.set(id, v); added++; }
       }
-      if(Array.isArray(d.memoryMessages)) memory=memory.concat(d.memoryMessages);
+      if(Array.isArray(d.memoryMessages)){
+        for(const message of d.memoryMessages){
+          // The same attached history can recur on subsequent pages.
+          const id=String(message?.id ?? '');
+          if(id && seenMemory.get(id)===JSON.stringify(message)) continue;
+          if(id) seenMemory.set(id,JSON.stringify(message));
+          memory.push(message);
+        }
+      }
       server={
         hasHistory:d.hasHistory ?? null,
         historyMessageLimit:d.historyMessageLimit ?? null,
@@ -1732,7 +1984,11 @@
       };
 
       const more=d.hasHistory===true || (d.nextCursor!==null && d.nextCursor!==undefined && d.nextCursor!=='');
-      if(!added || !more){ complete=true; break; }
+      if(!more){ complete=true; break; }
+      if(!added){
+        notes.push('CrushOn reported more history but returned no new messages. The capture is incomplete.');
+        break;
+      }
       if(!d.pager || typeof d.pager!=='object'){
         notes.push('CrushOn reported older history but exposed no pager to request it; older messages may be missing.');
         break;
@@ -2222,7 +2478,11 @@
   function buildChatBranchFiles(fetched, ctxBase, includeBranches=true){
     const tree=analyzeTree(fetched.nodes);
     const ctx={...ctxBase, nodes:fetched.nodes, tree, fetched};
-    const branches=includeBranches ? tree.branches : tree.branches.filter(b=>b.leaf===tree.newestLeaf);
+    // A single path needs no timestamp to disambiguate it.
+    const branches=includeBranches || tree.branches.length===1
+      ? tree.branches : tree.branches.filter(b=>b.leaf===tree.newestLeaf);
+    if(!branches.length && tree.branches.length)
+      tree.warnings.push('Cannot identify the newest branch without timestamps. Enable Include branches to export every path.');
     const files=branches.map(b=>{
       const j=branchJsonl(b, ctx);
       return {
@@ -2358,12 +2618,15 @@
     const now=new Date();
     const dosTime=((now.getHours()<<11)|(now.getMinutes()<<5)|(now.getSeconds()>>1))&0xFFFF;
     const dosDate=(((now.getFullYear()-1980)<<9)|((now.getMonth()+1)<<5)|now.getDate())&0xFFFF;
-    const chunks=[], central=[];
+    const chunks=[], central=[], paths=new Set();
     let offset=0;
     const u16=n=>[n&255,(n>>>8)&255];
     const u32=n=>[n&255,(n>>>8)&255,(n>>>16)&255,(n>>>24)&255];
     for(const e of entries){
+      if(paths.has(e.name)) throw new Error('Duplicate ZIP entry '+e.name+'. Export smaller groups separately.');
+      paths.add(e.name);
       const name=enc.encode(e.name);
+      if(name.length>65535) throw new Error('ZIP entry name too long.');
       const data=typeof e.data==='string' ? enc.encode(e.data) : e.data;
       const crc=crc32(data);
       const local=new Uint8Array([
@@ -2380,6 +2643,7 @@
     }
     if(entries.length>65535 || offset>0xFFFFFFFF) throw new Error('Export too large for a single ZIP file.');
     const cdSize=central.reduce((n,c)=>n+c.length,0);
+    if(offset+cdSize+22>0xFFFFFFFF) throw new Error('ZIP too large. Export smaller groups separately.');
     const end=new Uint8Array([
       ...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(entries.length), ...u16(entries.length),
       ...u32(cdSize), ...u32(offset), ...u16(0)
@@ -2471,8 +2735,8 @@
     }
     if(card) routeEntry(card, 'png', outputs, remote);
 
-    let stText='';
-    if(remote.length) stText=(await stSendEntries(remote)).text;
+    const sent=remote.length ? await stSendEntries(remote) : null;
+    const stText=sent?.text || '';
     const standalone = onlyPngDownload();
     if(standalone && card){
       cardNote = await saveExportedPng(ctx.aiName, ctx.route.characterId, card.data);
@@ -2504,7 +2768,7 @@
       manifest.warnings.forEach(w=>lines.push('– '+w));
     }
     updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
-    setStatus(`exported ${tree.branches.length} branches`,'ok');
+    setStatus(`exported ${tree.branches.length} branches`,sent?.out.failed.length || !manifest.capture.complete ? 'warn' : 'ok');
     return true;
   }
 
@@ -2559,7 +2823,7 @@
   async function listAllChats(onStep){
     const rc=await trpcCall('character.queryRecentCharacters', {nsfw:true, locale:(document.documentElement.lang||'en').slice(0,2)||'en'}, 'GET');
     if(!rc.ok) return {ok:false, error:`character.queryRecentCharacters unavailable (${rc.error})`};
-    const chars=Array.isArray(rc.data?.characters) ? rc.data.characters : null;
+    const chars=Array.isArray(rc.data?.characters) ? rc.data.characters.filter(c=>c?.id) : null;
     if(!chars) return {ok:false, error:'character.queryRecentCharacters returned no character list.'};
     const chats=[], problems=[];
     for(let i=0;i<chars.length;i++){
@@ -2569,7 +2833,7 @@
       if(!cid) continue;
       onStep && onStep(`listing chats: character ${i+1} of ${chars.length}…`);
       const lc=await listCharacterChats(cid, cleanAiNameExact(c.name||''));
-      if(!lc.ok){ problems.push({character_id:cid, character_name:c.name||'', error:lc.error}); if(lc.cancelled) break; continue; }
+      if(!lc.ok){ problems.push({character_id:cid, character_name:c.name||'', error:lc.error}); if(lc.cancelled) return {ok:false, cancelled:true}; continue; }
       chats.push(...lc.chats);
       if(typeof c.conversationCount==='number' && c.conversationCount!==lc.count){
         problems.push({character_id:cid, character_name:c.name||'', note:`character says ${c.conversationCount} chats; list returned ${lc.count}`});
@@ -2624,21 +2888,178 @@
     return `CrushOn Exporter — warnings and errors\nExported ${exportedAt} (v${SCRIPT_VERSION})\n\n`+L.join('\n').trim()+'\n';
   }
 
-  async function exportAllChats(characterId=null){
+  function startNativeSelection(){
+    closeMenus();
+    if($('#coNativeSelection') || $('#coGo')?.disabled || noFormatPicked()) return;
+    const whole=new Set(), individual=new Map(), excluded=new Set(), names=new Map();
+    const bar=el('div',{id:'coNativeSelection',role:'region','aria-label':'Export selection'});
+    const status=el('span',{'aria-live':'polite'});
+    const start=el('button',{id:'coExportSelected',type:'button',textContent:'Export selected'});
+    const cancel=el('button',{type:'button',textContent:'Cancel'});
+    bar.append(status,start,cancel);
+    document.body.append(bar);
+
+    // The drawer may mount in a portal or replace its contents when a
+    // character opens. Identify its native chat links on every redraw.
+    function inChatPanel(a){
+      if(a.closest('aside,nav,dialog,[role=dialog],[role=listbox],[data-vaul-drawer],[class*="drawer" i],[class*="sidebar" i]')) return true;
+      // Also handle panels built entirely out of unlabelled divs.
+      for(let panel=a.parentElement;panel && panel!==document.body;panel=panel.parentElement){
+        if(panel.matches('main,article,#chat-container')) break;
+        const style=getComputedStyle(panel);
+        if(style.position==='fixed' || ['scroll','auto'].includes(style.overflowY)) return true;
+      }
+      return false;
+    }
+    function route(a){
+      if(a.origin!==location.origin || a.closest('.prose,[contenteditable=true],[hidden],[aria-hidden=true]')) return null;
+      if(!inChatPanel(a)) return null;
+      const match=/^\/character\/([^/]+)\/chat(?:\/([^/]+))?\/?$/.exec(a.pathname);
+      if(!match) return null;
+      try{
+        const cid=decodeURIComponent(match[1]), id=decodeURIComponent(match[2]||'');
+        if(cid.includes('/') || id.includes('/')) return null;
+        return {cid,id};
+      }catch{ return null; }
+    }
+    function removeCheck(button){
+      button.parentElement?.classList.remove('coNativeStatic');
+      button.remove();
+    }
+    function draw(){
+      frame=0;
+      const links=document.querySelectorAll('a[href*="/character/"][href*="/chat"]');
+      const stale=new Set(document.querySelectorAll('button.coNativeCheck'));
+      let found=false;
+      for(const a of links){
+        const match=route(a);
+        if(!match) continue;
+        found=true;
+        const {cid,id}=match, key=cid+'/'+id;
+        let button=a.querySelector(':scope > .coNativeCheck');
+        const title=a.innerText.split('\n').map(t=>t.trim()).find(Boolean)||'';
+        if(!id && title) names.set(cid,title);
+        if(!button){
+          button=el('button',{type:'button',class:'coNativeCheck',role:'checkbox'});
+          if(getComputedStyle(a).position==='static') a.classList.add('coNativeStatic');
+          a.append(button);
+        }
+        stale.delete(button);
+        const selected=id ? (whole.has(cid) ? !excluded.has(key) : individual.has(key)) : whole.has(cid);
+        button.setAttribute('aria-checked',String(selected));
+        const label=id ? 'Select storyline: '+title : 'Select all storylines for '+(names.get(cid)||cid);
+        button.setAttribute('aria-label',label);
+        button.title=label;
+        button.onclick=e=>{
+          e.preventDefault(); e.stopPropagation();
+          const current=route(a);
+          if(!current || current.cid!==cid || current.id!==id){ schedule(); return; }
+          if(!id){
+            if(whole.has(cid)) whole.delete(cid);
+            else whole.add(cid);
+            for(const [key,chat] of individual) if(chat.characterId===cid) individual.delete(key);
+            for(const key of excluded) if(key.startsWith(cid+'/')) excluded.delete(key);
+          }else if(whole.has(cid)){
+            if(excluded.has(key)) excluded.delete(key); else excluded.add(key);
+          }else if(individual.has(key)) individual.delete(key);
+          else individual.set(key,{characterId:cid,conversationId:id,chatName:title});
+          schedule();
+        };
+      }
+      stale.forEach(removeCheck);
+      const msg=whole.size || individual.size
+        ? [whole.size && (whole.size+' whole character(s)'),individual.size && (individual.size+' individual chat(s)'),excluded.size && (excluded.size+' excluded')].filter(Boolean).join(' · ')
+        : found ? 'Check characters or storylines to export.' : 'Open CrushOn’s chat selector to choose chats.';
+      if(status.textContent!==msg) status.textContent=msg;
+      start.disabled=!whole.size && !individual.size;
+    }
+    let frame=0;
+    function schedule(){ if(!frame) frame=requestAnimationFrame(draw); }
+    const observer=new MutationObserver(schedule);
+    observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['href','hidden','aria-hidden']});
+    function close(){
+      observer.disconnect(); cancelAnimationFrame(frame);
+      document.querySelectorAll('button.coNativeCheck').forEach(removeCheck);
+      bar.remove();
+    }
+    cancel.onclick=close;
+    start.onclick=async()=>{
+      if(noFormatPicked()) return;
+      close();
+      const go=$('#coGo');
+      go.disabled=true;
+      try{ await exportAllChats(null,{whole,individual,excluded,names}); }
+      catch(e){ showPrompt('Selected export stopped. '+e.message,{cancel:false}); }
+      finally{ go.disabled=false; }
+    };
+    draw();
+  }
+
+  async function listNativeSelection(selection,onStep){
+    const chats=[], problems=[], groups=new Map();
+    for(const chat of selection.individual.values()){
+      if(!groups.has(chat.characterId)) groups.set(chat.characterId,[]);
+      groups.get(chat.characterId).push(chat);
+    }
+    const ids=new Set([...selection.whole,...groups.keys()]);
+    if(PACE.cancelled) return {ok:false,cancelled:true};
+    // One paced lookup covers a whole drawer. A character missing from
+    // Recent can still be named by a card seen later or its own profile.
+    const names=new Map(selection.names);
+    if([...ids].some(id=>!names.get(id) || names.get(id)===id)){
+      onStep('Checking character names…');
+      const recent=await trpcCall('character.queryRecentCharacters', {nsfw:true,locale:(document.documentElement.lang||'en').slice(0,2)}, 'GET');
+      if(recent.cancelled || PACE.cancelled) return {ok:false,cancelled:true};
+      if(recent.ok && Array.isArray(recent.data?.characters)){
+        for(const c of recent.data.characters){
+          if(c?.id && ids.has(String(c.id)) && typeof c.name==='string' && c.name.trim())
+            names.set(String(c.id),c.name.trim());
+        }
+      }
+    }
+    let count=0;
+    for(const cid of ids){
+      if(PACE.cancelled) return {ok:false,cancelled:true};
+      onStep('Checking selected character '+(++count)+' of '+ids.size+'…');
+      // An open storyline panel need not have rendered its character card.
+      // Resolve once per character at export, never freeze a click-time ID.
+      let name=names.get(cid)?.trim();
+      if(!name || name===cid) name=(await characterInfo(cid))?.name;
+      if(PACE.cancelled) return {ok:false,cancelled:true};
+      if(!name || name===cid){
+        problems.push({character_id:cid,error:'Could not verify the character name. Open its character card and retry.'});
+        continue;
+      }
+      if(!selection.whole.has(cid)){
+        for(const chat of groups.get(cid)) chats.push({...chat,characterName:name});
+        continue;
+      }
+      onStep('Listing selected character: '+name);
+      const result=await listCharacterChats(cid,name);
+      if(result.cancelled || PACE.cancelled) return {ok:false,cancelled:true};
+      if(result.ok) chats.push(...result.chats.filter(c=>!selection.excluded.has(cid+'/'+c.conversationId)));
+      else problems.push({character_id:cid,character_name:name,error:result.error});
+    }
+    return {ok:true,chats,characters:new Set(chats.map(c=>c.characterId)).size,problems};
+  }
+
+  async function exportAllChats(characterId=null, pickChats=false){
     const includeBranches=INCLUDE_BRANCHES;
     const standalone = !!characterId && onlyPngDownload();
-    const includeMemories=!characterId && MASTER_MEMORIES && hasDownloads();
+    const includeMemories=!characterId && !pickChats && MASTER_MEMORIES && hasDownloads();
     closeMenus();
     if(noFormatPicked()) return false;
     PACE.cancelled=false;
-    setPace(1500, 1000); // ≈1.5–2.5 s between requests, one at a time
+    if(pickChats) setPace(400, 200);
+    else setPace(1500, 1000);
     const cancelBtn={cancel:true, cancelText:'Stop', ok:false, onCancel:()=>{ PACE.cancelled=true; updatePrompt('Stopping after the current request…',{ok:false,cancel:false}); }};
-    showPrompt('Listing your chats…', cancelBtn);
+    showPrompt(pickChats ? 'Preparing selected chats…' : 'Listing your chats…', cancelBtn);
     setStatus('bulk: listing chats…','muted');
 
+    const onStep=s=>{ updatePrompt(s, cancelBtn); setStatus('bulk: '+s,'muted'); };
     const list=characterId
       ? {...await listCharacterChats(characterId, exportAIName()), characters:1, problems:[]}
-      : await listAllChats(s=>{ updatePrompt(s, cancelBtn); setStatus('bulk: '+s,'muted'); });
+      : pickChats ? await listNativeSelection(pickChats,onStep) : await listAllChats(onStep);
     if(list.ok && !list.chats.length){
       setStatus('no chats to export','warn');
       const reasons = list.problems.map(p => (p.character_name || p.character_id) + ': ' + (p.error || p.note));
@@ -2658,18 +3079,21 @@
       : `Found ${count} ${item}${count===1?'':'s'} across ${list.characters} character${list.characters===1?'':'s'}.`;
     const go=await new Promise(resolve=>showPrompt(
       summary+'\n\n'+
+      (pickChats && list.problems.length ? 'Skipped selections:\n'+list.problems.map(p=>(p.character_name||p.character_id)+' — '+p.error).join('\n')+'\n\n' : '')+
       (includeBranches ? `Every branch of each ${item} will be saved. ` : `The newest branch of each ${item} will be saved. `)+
       `Allow about ${mins} minute${mins===1?'':'s'} for the export. `+
       (EXPORT_FORMATS.png ? (characterId
         ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
-      (characterId ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
+      (characterId || pickChats ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
+      (sendFormat('chat') || sendFormat('char') ? (stPreview ? 'ST preview only. ' : 'SillyTavern sending is on. ') : '')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
       {okText:'Start', cancelText:'Cancel', onOK:()=>resolve(true), onCancel:()=>resolve(false)}));
     if(!go){ hidePrompt(); setStatus('bulk export cancelled','warn'); return false; }
 
+    setPace(1500, 1000);
     const exportedAt=new Date().toISOString();
-    const root=`${characterId ? safeFilePart(list.chats[0].characterName,'character')+' - storylines' : 'crushon-all-chats'} - ${ts()}/`;
+    const root=`${characterId ? safeFilePart(list.chats[0].characterName,'character')+' - storylines' : pickChats ? 'crushon-selected-chats' : 'crushon-all-chats'} - ${ts()}/`;
     const entries=[], remote=[], manifestFiles=[], chatResults=[], cards=[];
     const charFolder=new Map();
     let done=0, foldedRegens=0;
@@ -2712,6 +3136,11 @@
         renderedLeafId:null
       }, includeBranches);
       const {tree, ctx, files}=built;
+      if(!files.length){
+        chatResults.push({character_id:chat.characterId,character_name:chat.characterName,chat_id:chat.conversationId,
+          ok:false,error:tree.warnings.join(' ') || 'No exportable message path.'});
+        continue;
+      }
       for(const f of files){
         routeEntry({name:folder+f.name, data:f.data}, 'jsonl', entries, remote);
         if(EXPORT_FORMATS.txt) entries.push({name:folder+f.txtName, data:f.txt});
@@ -2755,7 +3184,7 @@
       exported_at:exportedAt,
       finished:!stopped,
       note:stopped ? 'Stopped by the user before every chat was exported; chats not listed under "chats" were not attempted.' : 'Every listed chat was attempted.',
-      listing:{source:characterId ? 'chat.listConversations' : 'character.queryRecentCharacters + chat.listConversations', characters:list.characters, chats_listed:list.chats.length, problems:list.problems},
+      listing:{...(pickChats ? {selection:'user_selected'} : {}), source:pickChats ? 'native selector links and selected character storylines' : characterId ? 'chat.listConversations' : 'character.queryRecentCharacters + chat.listConversations', characters:list.characters, chats_listed:list.chats.length, problems:list.problems},
       options:{...exportOptions(null), scope:includeBranches ? 'all_branches' : 'newest_branch_per_chat', other_regenerations:foldedRegens},
       totals:{chats_attempted:chatResults.length, chats_failed:failed.length, chats_incomplete:incomplete.length, files:manifestFiles.length,
         ...(EXPORT_FORMATS.png ? {cards:cards.filter(c=>c.ok).length} : {})},
@@ -2773,7 +3202,9 @@
     let stText='', stProblems=[];
     if(remote.length){
       const sent=await stSendEntries(remote);
-      stText=sent.text; stProblems=sent.out.failed;
+      stText=sent.text;
+      // Keep private ST filenames and server details out of shareable archives.
+      stProblems=sent.out.failed.length ? [sent.out.failed.length+' ST operations need review. See the on-screen report.'] : [];
     }
     let zip=null, pngNote='';
     if(standalone){
@@ -3606,10 +4037,12 @@
             ? ('data:'+type+','+encodeURIComponent(data))
             : URL.createObjectURL(blob);
 
+          const release=()=>{ if(url.startsWith('blob:')) URL.revokeObjectURL(url); };
           GM_download({
             url,
             name,
-            onerror:tryAnchor,
+            onload:release,
+            onerror:()=>{ release(); tryAnchor(); },
             saveAs:true
           });
 
@@ -3719,6 +4152,10 @@
   // ↓ depends on the page: a memory page exports that memory, your account
   // page exports all your memories, a chat exports ONE / ALL storylines.
   async function exportByScope(){
+    if($('#coNativeSelection')){
+      $('#coExportSelected')?.click();
+      return;
+    }
     const memoryHere=memoryRouteId(), accountHere=isAccountPage();
     if(!memoryHere && !accountHere){
       // The card belongs to the character, so it needs no conversation lookup.
@@ -3864,7 +4301,8 @@
         }
       }
 
-      const stText = remote.length ? (await stSendEntries(remote)).text : '';
+      const sent = remote.length ? await stSendEntries(remote) : null;
+      const stText = sent?.text || '';
       const lines=[];
       if(completed.length || remote.length){
         const exportedChat = picks.includes('txt') || picks.includes('jsonl');
@@ -3895,7 +4333,7 @@
       showPrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       setStatus(
         remote.length ? 'See SillyTavern export results' : completed.length ? 'exported: ' + completed.map(x=>x.replace(/^•\s*/, '')).join(' + ') : 'export failed',
-        completed.length || remote.length ? 'ok' : 'warn'
+        !sent?.out.failed.length && (completed.length || remote.length) ? 'ok' : 'warn'
       );
     }catch(e){
       setStatus('export failed','warn');
