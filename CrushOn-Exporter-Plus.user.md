@@ -1821,6 +1821,7 @@
     for(;;){
       if(PACE.cancelled) return {ok:false, status:0, error:'cancelled', cancelled:true};
       await paceWait();
+      if(PACE.cancelled) return {ok:false, status:0, error:'cancelled', cancelled:true};
       const res=await trpcOnce(proc, input, method);
       if(res.ok || !isRetryable(res) || attempt>=3) return res;
       const backoff=(res.retryAfter ? res.retryAfter*1000 : 8000*Math.pow(2,attempt));
@@ -2856,7 +2857,7 @@
     return {ok:true, characters:chars.length, chats, problems};
   }
 
-  function buildIssuesReport({exportedAt, stopped, list, chatResults, cards, memoryPart}){
+  function buildIssuesReport({exportedAt, stopped, list, chatResults, cards, memoryPart, introductions=[]}){
     const L=[], who=r=>`${r.character_name||'(unknown character)'}${r.chat_name ? ` — "${r.chat_name}"` : ''} [chat ${r.chat_id}]`;
     const isMemNote=w=>/^CrushOn returned \d+ "memory" message/.test(w);
     const failed=chatResults.filter(r=>!r.ok), incomplete=chatResults.filter(r=>r.ok && r.complete===false);
@@ -2881,6 +2882,11 @@
     if(cardFails.length){
       L.push('', `CHARACTER CARDS NOT SAVED (${cardFails.length})`);
       cardFails.forEach(c=>L.push(`- ${c.character_name} [${c.character_id}]: ${c.why||'unknown reason'}`));
+    }
+    const introFails=introductions.filter(intro=>intro.error);
+    if(introFails.length){
+      L.push('', `CHARACTER INTRODUCTIONS NOT SAVED (${introFails.length})`);
+      introFails.forEach(intro=>L.push(`- ${intro.character_id}: ${intro.error}`));
     }
     if(memoryPart){
       if(memoryPart.error){
@@ -3072,11 +3078,12 @@
       updatePrompt(msg,cancelBtn);
       setStatus(msg,'muted');
       const folder='Chats/'+safeFilePart(name,'character')+' ('+safeFilePart(id,'id')+')/';
-      const result=await addIntroFiles(id,entries,root+'/'+folder,types);
+      const result=await addIntroFiles(id,entries,root+'/'+folder,types,pacedIntroRequest);
       introductions.push({...result,folder});
     }
     const saved=introductions.filter(r=>r.files?.length).length;
     const stopped=PACE.cancelled;
+    PACE.cancelled=false;
     const lines=[(stopped?'Stopped. ':'')+saved+' of '+characters.size+' characters exported ('+entries.length+' files).'];
     if(entries.length){
       const manifest={introductions,stopped,problems:list.problems};
@@ -3117,9 +3124,10 @@
       updatePrompt(list.cancelled ? 'Stopped. Nothing was downloaded.' : 'Could not list your chats:\n'+list.error+'\n\nNothing was downloaded.', {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
-    if(pickChats && introMode!=='off' && !EXPORT_FORMATS.png && !EXPORT_FORMATS.txt && !EXPORT_FORMATS.jsonl &&
+    const types=introTypes();
+    if(pickChats && types.length && !EXPORT_FORMATS.png && !EXPORT_FORMATS.txt && !EXPORT_FORMATS.jsonl &&
        !sendFormat('chat') && !sendFormat('char')){
-      return exportSelectedIntros(list,introTypes(),cancelBtn);
+      return exportSelectedIntros(list,types,cancelBtn);
     }
     const introductions=[];
     const mins=Math.max(1, Math.round(list.chats.length*2.2/60));
@@ -3146,7 +3154,7 @@
     const exportedAt=new Date().toISOString();
     const root=`${characterId ? safeFilePart(list.chats[0].characterName,'character')+' - storylines' : pickChats ? 'crushon-selected-chats' : 'crushon-all-chats'} - ${ts()}/`;
     const entries=[], remote=[], manifestFiles=[], chatResults=[], cards=[];
-    const charFolder=new Map();
+    const charFolder=new Map(), chatCharacters=new Set();
     let done=0, foldedRegens=0;
     for(const chat of list.chats){
       if(PACE.cancelled) break;
@@ -3154,6 +3162,13 @@
       const label=`chat ${done} of ${list.chats.length} (${chat.characterName})`;
       updatePrompt(`Exporting ${label}…\n${manifestFiles.length} branch files so far.`, cancelBtn);
       setStatus('bulk: '+label,'muted');
+      if(!charFolder.has(chat.characterId)){
+        charFolder.set(chat.characterId, `Chats/${safeFilePart(chat.characterName,'character')} (${safeFilePart(chat.characterId.slice(0,8),'id')})/`);
+        if(types.length){
+          introductions.push(await addIntroFiles(chat.characterId,entries,root+charFolder.get(chat.characterId),types,pacedIntroRequest));
+          if(PACE.cancelled) break;
+        }
+      }
       const fetched=await fetchConversationTree(chat.conversationId);
       if(!fetched.ok){
         chatResults.push({character_id:chat.characterId, character_name:chat.characterName, chat_id:chat.conversationId, ok:false, error:fetched.error});
@@ -3164,10 +3179,8 @@
         chatResults.push({character_id:chat.characterId, character_name:chat.characterName, chat_id:chat.conversationId, ok:true, branches:0, note:'empty conversation'});
         continue;
       }
-      if(!charFolder.has(chat.characterId)){
-        charFolder.set(chat.characterId, `Chats/${safeFilePart(chat.characterName,'character')} (${safeFilePart(chat.characterId.slice(0,8),'id')})/`);
-        if(introMode!=='off' && !PACE.cancelled)
-          introductions.push(await addIntroFiles(chat.characterId,entries,root+charFolder.get(chat.characterId)));
+      if(!chatCharacters.has(chat.characterId)){
+        chatCharacters.add(chat.characterId);
         if((EXPORT_FORMATS.png || sendFormat('char')) && !PACE.cancelled){
           updatePrompt(`Exporting ${label}…\nReading ${chat.characterName}'s character card…`, cancelBtn);
           const cardName=`${safeFilePart(chat.characterName,'character')}.png`;
@@ -3247,14 +3260,15 @@
       ...(EXPORT_FORMATS.png ? {cards} : {}),
       chats:chatResults
     };
-    const report=buildIssuesReport({exportedAt, stopped, list, chatResults, cards, memoryPart});
-    if(!manifestFiles.length){
+    const savedIntros=introductions.filter(row=>row.files?.length).length;
+    const report=buildIssuesReport({exportedAt, stopped, list, chatResults, cards, memoryPart, introductions});
+    if(!manifestFiles.length && !savedIntros){
       setStatus('bulk export: nothing collected','warn');
       updatePrompt(['No chat branches were collected.', report].filter(Boolean).join('\n\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
     let stText='', stProblems=[];
-    if(remote.length){
+    if(remote.length && manifestFiles.length){
       const sent=await stSendEntries(remote);
       stText=sent.text;
       // Keep private ST filenames and server details out of shareable archives.
@@ -3283,9 +3297,10 @@
       stopped ? `Stopped early. Saved what was collected (${chatResults.length} of ${list.chats.length} chats attempted).` : `Attempted all ${list.chats.length} chats.`,
       foldedRegens ? `${foldedRegens} older regenerated repl${foldedRegens===1?'y':'ies'} ${KEEP_REGENS ? 'kept as swipes' : 'left out'}.` : '',
       standalone ? pngNote : EXPORT_FORMATS.png ? `${cards.filter(c=>c.ok).length} of ${cards.length} character cards saved${cards.some(c=>!c.ok) ? '; see manifest.json → cards for the rest' : ''}.` : '',
-      `${manifestFiles.length} branches across ${charFolder.size} characters${zip ? ', '+(zip.size>=1048576 ? (Math.round(zip.size/1048576*10)/10)+' MB' : Math.max(1,Math.round(zip.size/1024))+' KB') : ''}.`,
+      `${manifestFiles.length} branches across ${chatCharacters.size} characters${zip ? ', '+(zip.size>=1048576 ? (Math.round(zip.size/1048576*10)/10)+' MB' : Math.max(1,Math.round(zip.size/1024))+' KB') : ''}.`,
+      savedIntros ? `Saved introductions for ${savedIntros} character${savedIntros===1?'':'s'}.` : '',
       stText,
-      !incomplete.length && !failed.length ? 'Every exported chat came back complete.' : '',
+      manifestFiles.length && !incomplete.length && !failed.length ? 'Every exported chat came back complete.' : '',
       memoryPart && !memoryPart.error ? `${memoryPart.totals.files} of ${memoryPart.totals.attempted} memories saved.` : '',
       zip && (report || stProblems.length) ? 'Details are in WARNINGS-AND-ERRORS.txt inside the ZIP.' : report
     ].filter(Boolean);
@@ -4577,9 +4592,9 @@
     return doc.innerHTML;
   }
 
-  async function introductionFiles(id,types,cached=null,current=false){
+  async function introductionFiles(id,types,cached=null,current=false,request=trpc){
       if(!id) throw Error('Open a character or chat first.');
-      const found=cached || (current ? await findCharacter() : {c:await trpcCharacterLookup(id)});
+      const found=cached || (current ? await findCharacter() : {c:await trpcCharacterLookup(id,null,request)});
       const c=found?.c;
       if(!c || found.source==='dom') throw Error('Character data unavailable.');
       const keys=['htmlIntroduction','introductionHtml','introHtml','htmlIntro','introduction','intro','descriptionHtml','description','bio','about','profile','summary','shortDescription'];
@@ -4594,7 +4609,7 @@
       // Chat records sometimes contain only a short description.
       if(!item || keys.indexOf(item.key)>=6){
         try{
-          const profile=unwrapChar(await trpc('character.getCharacter',{characterId:id,displayPosition:2}));
+          const profile=unwrapChar(await request('character.getCharacter',{characterId:id,displayPosition:2}));
           const other=readIntro(profile);
           if(other && (!item || keys.indexOf(other.key)<keys.indexOf(item.key) ||
             (other.key===item.key && other.raw.length>item.raw.length))) item=other;
@@ -4625,9 +4640,15 @@
       });
   }
 
-  async function addIntroFiles(id,entries,prefix='',types=introTypes()){
+  async function pacedIntroRequest(proc,input){
+    const result=await trpcCall(proc,input,'GET');
+    if(!result.ok) throw Error(result.error);
+    return result.data;
+  }
+
+  async function addIntroFiles(id,entries,prefix='',types=introTypes(),request=trpc){
     try{
-      const files=await introductionFiles(id,types);
+      const files=await introductionFiles(id,types,null,false,request);
       for(const file of files) entries.push({name:prefix+file.name,data:file.data});
       return {character_id:id,files:files.map(f=>f.name)};
     }catch(e){ return {character_id:id,error:e.message}; }
@@ -5117,7 +5138,7 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
     return best.obj;
   }
 
-  async function trpcCharacterLookup(id, onStep){
+  async function trpcCharacterLookup(id, onStep, request=trpc){
     if(!id){
       return null;
     }
@@ -5129,7 +5150,7 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
 
     const attempt = async (proc, input) => {
       try{
-        const j = await trpc(proc, input);
+        const j = await request(proc, input);
         const c = unwrapChar(j);
 
         if(c){
@@ -5202,7 +5223,7 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
     step('queryRecentCharacters');
 
     try{
-      const j = await trpc(
+      const j = await request(
         'character.queryRecentCharacters',
         {
           nsfw:true,
