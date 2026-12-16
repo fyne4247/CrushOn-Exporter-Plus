@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         CrushOn Exporter Plus v3
 // @namespace    co-export-plus
-// @version      3.0.0
-// @description  Export selected CrushOn chats and character cards, preview SillyTavern updates, and link diverging storylines as branches.
+// @version      3.0.1
+// @description  Export selected CrushOn chats, introductions and character cards, preview SillyTavern updates, and link diverging storylines as branches.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
 // @run-at       document-idle
@@ -61,8 +61,12 @@
     token: null
   };
   const sendFormat = key => ST.enabled && ST.connected && EXPORT_FORMATS[key];
-  const hasDownloads = () => EXPORT_FORMATS.png || EXPORT_FORMATS.jsonl || EXPORT_FORMATS.txt;
-  const onlyPngDownload = () => EXPORT_FORMATS.png && !EXPORT_FORMATS.jsonl && !EXPORT_FORMATS.txt;
+  const introModes=['off','html','md','both'];
+  let introMode=coGetValue('co_intro_mode','off');
+  if(!introModes.includes(introMode)) introMode='off';
+  const introTypes=()=>introMode==='both'?['html','md']:introMode==='off'?[]:[introMode];
+  const hasDownloads = () => introMode!=='off' || EXPORT_FORMATS.png || EXPORT_FORMATS.jsonl || EXPORT_FORMATS.txt;
+  const onlyPngDownload = () => introMode==="off" && EXPORT_FORMATS.png && !EXPORT_FORMATS.jsonl && !EXPORT_FORMATS.txt;
   function routeEntry(entry, format, local, remote){
     if(EXPORT_FORMATS[format]) local.push(entry);
     if(sendFormat(format === 'png' ? 'char' : 'chat')) remote.push(entry);
@@ -560,7 +564,7 @@
   #coBox[data-collapsed="1"] button:not(#coMin){display:none}
 
 
-  .coMenu{position:fixed;background:#151515;color:#fff;border:1px solid #3a3a3a;border-radius:10px;box-shadow:0 10px 32px #000b;display:none;min-width:240px;padding:6px;z-index:2147483647}
+  .coMenu{max-height:calc(100vh - 90px);overflow-y:auto;position:fixed;background:#151515;color:#fff;border:1px solid #3a3a3a;border-radius:10px;box-shadow:0 10px 32px #000b;display:none;min-width:240px;padding:6px;z-index:2147483647}
   .coMenu button{display:block;width:100%;text-align:left;margin:2px 0;padding:8px 10px;background:#1b1b1c;color:#fff;border:1px solid #333;border-radius:8px;cursor:pointer}
   .coMenu .coHead{padding:8px 10px 3px;font:600 10px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.8px;color:#888}
   .coMenu .coSub{display:none;margin-left:12px}
@@ -700,6 +704,8 @@
 
   // ---------- settings menu labels ----------
   function updateToolsMenuLabels(){
+    const introBtn=$('#coIntroMode');
+    if(introBtn) introBtn.textContent='Character intro: '+({off:'OFF',html:'HTML',md:'Markdown',both:'HTML + Markdown'})[introMode];
     const folderBtn=$('#coPngFolder');
     if(folderBtn) folderBtn.textContent = PNG_FOLDER ? `Use browser downloads (leave ${PNG_FOLDER.name})` : 'Choose PNG save folder…';
     const imgBtn=$('#coToggleImages');
@@ -944,8 +950,8 @@
     try{ coSetValue('co_scope', EXPORT_SCOPE); }catch(_){}
     updateScopeLabels();
   }
-  function isCharacterCardOnlyExport(){
-    return (EXPORT_FORMATS.png || sendFormat('char')) && !sendFormat('chat') && !EXPORT_FORMATS.jsonl && !EXPORT_FORMATS.txt && !!pageCharacterId();
+  function isCharacterOnlyExport(){
+    return (introMode!=='off' || EXPORT_FORMATS.png || sendFormat('char')) && !sendFormat('chat') && !EXPORT_FORMATS.jsonl && !EXPORT_FORMATS.txt && !!pageCharacterId();
   }
   function updateScopeLabels(){
     const b = $('#coScope');
@@ -959,7 +965,7 @@
     const go = $('#coGo');
     const preview=stPreview && (sendFormat('chat') || sendFormat('char'));
     if(go) go.textContent=preview ? '👁' : '↓';
-    if(go) go.title = (isCharacterCardOnlyExport() ? 'Export the character card (.png)'
+    if(go) go.title = (isCharacterOnlyExport() ? 'Export selected character files'
       : EXPORT_SCOPE==='all' ? 'Export all storylines for this character (.zip)'
       : INCLUDE_BRANCHES ? 'Export all branches of the open storyline (.zip)' : 'Export the visible chat');
     if(preview && go) go.title='Preview ST changes. Local downloads still run.';
@@ -1057,6 +1063,7 @@
       mk('Export selected chats…', startNativeSelection),
       mk('Memories only (.zip)', ()=>exportAllMemories()),
       mk('HTML export (this chat)', exportHTML),
+
       divider(true),
       head('SILLYTAVERN'),
       Object.assign(mk('', stToggle), {id:'coStEnable'}),
@@ -1065,6 +1072,12 @@
       Object.assign(mk('Test SillyTavern connection', ()=>stTest()), {id:'coStTest'}),
       divider(true),
       head('OPTIONS'),
+      toggle('coIntroMode','Click to cycle OFF / HTML / Markdown / both. Saved locally with ↓ or in chat ZIPs.',()=>{
+        introMode=introModes[(introModes.indexOf(introMode)+1)%introModes.length];
+        coSetValue('co_intro_mode',introMode);
+        updateToolsMenuLabels();
+        updateScopeLabels();
+      }),
       toggle('coToggleMemories', 'On: Master export also saves your memories, in a Memories/ folder beside Chats/', ()=>setMasterMemories(!MASTER_MEMORIES)),
       toggle('coToggleContinue', 'Leave out your messages that only say "continue"', ()=>setSkipContinue(!SKIP_CONTINUE)),
       toggle('coToggleBranches', 'Include every branch of each exported storyline', ()=>setIncludeBranches(!INCLUDE_BRANCHES)),
@@ -1789,7 +1802,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.0.0'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.0.1'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2683,7 +2696,7 @@
   }
 
   function noFormatPicked(localOnly=false){
-    if(!localOnly && (sendFormat('char') || sendFormat('chat'))) return false;
+    if(!localOnly && (introMode!=='off' || sendFormat('char') || sendFormat('chat'))) return false;
     if(['jsonl','txt','png'].some(k=>EXPORT_FORMATS[k])) return false;
     showPrompt(localOnly ? 'Select PNG, JSONL, or TXT for memory downloads.' : 'Select at least one toolbar output, then try again.', {okText:'ok', cancel:false, onOK:hidePrompt});
     setStatus('no format selected','warn');
@@ -2734,6 +2747,7 @@
       if(EXPORT_FORMATS.txt) outputs.push({name:f.txtName, data:f.txt});
     }
     if(card) routeEntry(card, 'png', outputs, remote);
+    if(introMode!=='off') manifest.introduction=await addIntroFiles(ctx.route.characterId,outputs);
 
     const sent=remote.length ? await stSendEntries(remote) : null;
     const stText=sent?.text || '';
@@ -3043,6 +3057,38 @@
     return {ok:true,chats,characters:new Set(chats.map(c=>c.characterId)).size,problems};
   }
 
+  async function exportSelectedIntros(list,types,cancelBtn){
+    const characters=new Map(list.chats.map(c=>[c.characterId,c.characterName]));
+    const summary='Export introductions for '+characters.size+' selected characters ('+types.join(' + ')+')? No chat messages will be downloaded.';
+    const skipped=list.problems.map(p=>(p.character_name||p.character_id)+' — '+p.error);
+    const go=await new Promise(resolve=>showPrompt(summary+(skipped.length?'\nSkipped selections:\n'+skipped.join('\n'):''),
+      {okText:'Start',cancelText:'Cancel',onOK:()=>resolve(true),onCancel:()=>resolve(false)}));
+    if(!go){ hidePrompt(); setStatus('Export cancelled','muted'); return false; }
+    const entries=[], introductions=[];
+    const root='crushon-selected-intros-'+ts();
+    for(const [id,name] of characters){
+      if(PACE.cancelled) break;
+      const msg='Reading introduction '+(introductions.length+1)+' of '+characters.size+' ('+name+')';
+      updatePrompt(msg,cancelBtn);
+      setStatus(msg,'muted');
+      const folder='Chats/'+safeFilePart(name,'character')+' ('+safeFilePart(id,'id')+')/';
+      const result=await addIntroFiles(id,entries,root+'/'+folder,types);
+      introductions.push({...result,folder});
+    }
+    const saved=introductions.filter(r=>r.files?.length).length;
+    const stopped=PACE.cancelled;
+    const lines=[(stopped?'Stopped. ':'')+saved+' of '+characters.size+' characters exported ('+entries.length+' files).'];
+    if(entries.length){
+      const manifest={introductions,stopped,problems:list.problems};
+      entries.push({name:root+'/manifest.json',data:JSON.stringify(manifest,null,2)});
+      download(root+'.zip',makeZip(entries),'application/zip');
+    }
+    for(const r of introductions) if(r.error) lines.push(r.character_id+' — '+r.error);
+    updatePrompt(lines.join('\n'),{okText:'OK',cancel:false,onOK:hidePrompt});
+    setStatus(lines[0],saved===characters.size?'ok':'warn');
+    return !!saved;
+  }
+
   async function exportAllChats(characterId=null, pickChats=false){
     const includeBranches=INCLUDE_BRANCHES;
     const standalone = !!characterId && onlyPngDownload();
@@ -3071,6 +3117,11 @@
       updatePrompt(list.cancelled ? 'Stopped. Nothing was downloaded.' : 'Could not list your chats:\n'+list.error+'\n\nNothing was downloaded.', {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
+    if(pickChats && introMode!=='off' && !EXPORT_FORMATS.png && !EXPORT_FORMATS.txt && !EXPORT_FORMATS.jsonl &&
+       !sendFormat('chat') && !sendFormat('char')){
+      return exportSelectedIntros(list,introTypes(),cancelBtn);
+    }
+    const introductions=[];
     const mins=Math.max(1, Math.round(list.chats.length*2.2/60));
     const count=list.chats.length;
     const item=characterId ? 'storyline' : 'chat';
@@ -3115,6 +3166,8 @@
       }
       if(!charFolder.has(chat.characterId)){
         charFolder.set(chat.characterId, `Chats/${safeFilePart(chat.characterName,'character')} (${safeFilePart(chat.characterId.slice(0,8),'id')})/`);
+        if(introMode!=='off' && !PACE.cancelled)
+          introductions.push(await addIntroFiles(chat.characterId,entries,root+charFolder.get(chat.characterId)));
         if((EXPORT_FORMATS.png || sendFormat('char')) && !PACE.cancelled){
           updatePrompt(`Exporting ${label}…\nReading ${chat.characterName}'s character card…`, cancelBtn);
           const cardName=`${safeFilePart(chat.characterName,'character')}.png`;
@@ -3189,6 +3242,7 @@
       totals:{chats_attempted:chatResults.length, chats_failed:failed.length, chats_incomplete:incomplete.length, files:manifestFiles.length,
         ...(EXPORT_FORMATS.png ? {cards:cards.filter(c=>c.ok).length} : {})},
       files:manifestFiles,
+      ...(introductions.length?{introductions}:{}),
       ...(memoryPart ? {memories:memoryPart.error ? {error:memoryPart.error} : {manifest:'Memories/manifest.json', totals:memoryPart.totals, listing:memoryPart.listing.totals}} : {}),
       ...(EXPORT_FORMATS.png ? {cards} : {}),
       chats:chatResults
@@ -4159,7 +4213,7 @@
     const memoryHere=memoryRouteId(), accountHere=isAccountPage();
     if(!memoryHere && !accountHere){
       // The card belongs to the character, so it needs no conversation lookup.
-      if(isCharacterCardOnlyExport() || (EXPORT_SCOPE==='one' && !INCLUDE_BRANCHES)) return captureAndExport();
+      if(isCharacterOnlyExport() || (EXPORT_SCOPE==='one' && !INCLUDE_BRANCHES)) return captureAndExport();
     }
     const go = $('#coGo');
     if(go){ if(go.disabled) return; go.disabled = true; go.classList.add('busy'); }
@@ -4179,9 +4233,11 @@
   async function captureAndExport(){
     closeMenus();
 
+    const types=introTypes();
     const requested = ['txt','jsonl','png'].filter(k=>EXPORT_FORMATS[k]);
     if(sendFormat('char') && !requested.includes('png')) requested.push('png');
     if(sendFormat('chat') && !requested.includes('jsonl')) requested.push('jsonl');
+    if(types.length) requested.push("intro");
     if(!requested.length){
       showPrompt(
         'Select at least one toolbar output, then press ↓ again.',
@@ -4272,8 +4328,18 @@
         return;
       }
 
-      // More than one actual output suppresses the one-file mobile share sheet.
-      MULTI_DOWNLOAD = picks.filter(key => EXPORT_FORMATS[key]).length > 1;
+      const intros=[];
+      if(types.length){
+        try{
+          const id=pageCharacterId();
+          intros.push(...await introductionFiles(id,types,CHAR?.id===id?CHAR:null,true));
+        }catch(e){ skipped.push('Introduction skipped — '+e.message); }
+      }
+      MULTI_DOWNLOAD = picks.filter(key => EXPORT_FORMATS[key]).length + intros.length > 1;
+      for(const file of intros){
+        download(file.name,file.data,file.mime);
+        completed.push('• '+file.name);
+      }
 
       if(picks.includes('txt')){
         setStatus('exporting .txt…','muted');
@@ -4509,6 +4575,62 @@
     }
     appendSafe(root,doc);
     return doc.innerHTML;
+  }
+
+  async function introductionFiles(id,types,cached=null,current=false){
+      if(!id) throw Error('Open a character or chat first.');
+      const found=cached || (current ? await findCharacter() : {c:await trpcCharacterLookup(id)});
+      const c=found?.c;
+      if(!c || found.source==='dom') throw Error('Character data unavailable.');
+      const keys=['htmlIntroduction','introductionHtml','introHtml','htmlIntro','introduction','intro','descriptionHtml','description','bio','about','profile','summary','shortDescription'];
+      function readIntro(record){
+        for(const key of keys){
+          const value=record?.[key];
+          const raw=typeof value==='string'?value:value?.html;
+          if(typeof raw==='string' && raw.trim()) return {key,raw};
+        }
+      }
+      let item=readIntro(c);
+      // Chat records sometimes contain only a short description.
+      if(!item || keys.indexOf(item.key)>=6){
+        try{
+          const profile=unwrapChar(await trpc('character.getCharacter',{characterId:id,displayPosition:2}));
+          const other=readIntro(profile);
+          if(other && (!item || keys.indexOf(other.key)<keys.indexOf(item.key) ||
+            (other.key===item.key && other.raw.length>item.raw.length))) item=other;
+        }catch(_){}
+      }
+      if(current && id!==pageCharacterId()) throw Error('Character changed. Try again.');
+      if(!item) throw Error('No introduction or description returned.');
+      const {key,raw}=item;
+      const name=String(pick(c,CARD_KEYS.name)||id);
+      const label=keys.indexOf(key)<6?'introduction':'description';
+      return types.map(ext=>{
+        const filename=safeFilePart(name,'character')+' - '+label+'.'+ext;
+        if(ext==='md'){
+          // Outgrow any backtick runs in the source so it stays in one code block.
+          let width=3;
+          for(const run of raw.match(/`+/g)||[]) width=Math.max(width,run.length+1);
+          const fence='`'.repeat(width);
+          const data=fence+'html\n'+raw+(/[\r\n]$/.test(raw)?'':'\n')+fence+'\n';
+          return {name:filename,data,mime:'text/markdown;charset=utf-8'};
+        }
+        // Preserve the API string verbatim after the safety header. Never parse
+        // it into the live page or apply the chat renderer's styles to it.
+        const header=`<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; img-src https: http: data:; style-src 'unsafe-inline' https: http:; font-src https: http: data:; media-src https: http: data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1">
+`;
+        return {name:filename,data:header+raw,mime:'text/html;charset=utf-8'};
+      });
+  }
+
+  async function addIntroFiles(id,entries,prefix='',types=introTypes()){
+    try{
+      const files=await introductionFiles(id,types);
+      for(const file of files) entries.push({name:prefix+file.name,data:file.data});
+      return {character_id:id,files:files.map(f=>f.name)};
+    }catch(e){ return {character_id:id,error:e.message}; }
   }
 
   async function exportHTML(){
