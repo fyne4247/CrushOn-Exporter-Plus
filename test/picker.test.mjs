@@ -42,7 +42,7 @@ test('native links survive drawer replacement and produce a scoped ZIP and ST pr
   try{
     const mock=`
     window.calls=[];
-    ST.enabled=ST.connected=stPreview=true;
+    ST.enabled=ST.connected=true;
     Object.assign(EXPORT_FORMATS,{chat:true,char:false,png:false,jsonl:true,txt:true});
     stRefreshMenu();
     trpcCharacterLookup=async id=>({name:id==='one'?'Alice':'Bob',first_mes:'Hello'});
@@ -87,6 +87,10 @@ test('native links survive drawer replacement and produce a scoped ZIP and ST pr
         const $=s=>document.querySelector(s), wait=ms=>new Promise(r=>setTimeout(r,ms));
         const pick=()=>[...document.querySelectorAll('#coMenuExport button')].find(b=>b.textContent==='Export selected chats…').click();
         const check=(ok,label)=>{if(!ok)throw Error(label)};
+        const inspect=()=>[...document.querySelectorAll('.coSub button')].find(b=>b.textContent.startsWith('Inspect text differences')).click();
+        inspect();
+        check($('#coPromptMsg').textContent.includes('Run Preview ST changes first'),'no preview yet');
+        $('#coPromptOK').click();
         pick();
         check(document.querySelectorAll('.coNativeCheck').length===1,'drawer discovery');
         $('#coNativeSelection button:last-child').click();
@@ -102,7 +106,11 @@ test('native links survive drawer replacement and produce a scoped ZIP and ST pr
         $('#panel button').click();
         await wait(30);
         check(calls.length===0,'lookups before export');
-        $('#coNativeSelection button').click();
+        $('#coCfg').click();
+        [...document.querySelectorAll('#coMenuExport button')].find(b=>b.textContent==='Debug ▸').click();
+        const preview=$('.coSub.open #coStPreview');
+        check(preview && !preview.hasAttribute('aria-pressed'),'one-shot Debug preview');
+        preview.click();
         await wait(40);
         const summary=$('#coPromptMsg').textContent;
         check(summary.includes('2 chats') && summary.includes('ST preview only'),summary);
@@ -110,6 +118,10 @@ test('native links survive drawer replacement and produce a scoped ZIP and ST pr
         await wait(400);
         const report=$('#coPromptMsg').textContent;
         check(report.includes('PREVIEW ONLY') && report.includes('2 changes'), report+' '+calls);
+        $('#coPromptOK').click();
+        inspect();
+        check($('#coPromptMsg').textContent.includes('last preview found no text mismatches'),'completed preview with no excerpts');
+        check($('#coGo').textContent==='↓','normal export button changed');
         check(!calls.includes('/api/chats/save') && calls.includes('first') && calls.includes('keep') && !calls.includes('omit'),'wrong calls '+calls);
         const zip=await archive.text();
         check(zip.includes('"name":"Alice"') && zip.includes('AI: Alice') && zip.includes('AI: Bob'),'transcript labels');

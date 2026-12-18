@@ -36,11 +36,11 @@ function fixture(initial={},opts={}){
       default: throw Error('Unexpected '+path);
     }
   }
-  const send=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','window','updatePrompt','crypto','stPreview',
-    'let stSending=false;'+sender+'; return stSendEntries;')(ST,api,async()=>'User',()=>'bot',()=>'bot',{confirm:()=>opts.approve??true},()=>{},webcrypto,!!opts.preview);
+  const {send,excerpts}=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','window','updatePrompt','crypto',
+    'let stSending=false,lastPreviewExcerpts=null;'+sender+'; return {send:stSendEntries,excerpts:()=>lastPreviewExcerpts};')(ST,api,async()=>'User',()=>'bot',()=>'bot',{confirm:()=>opts.approve??true},()=>{},webcrypto);
   const items=chats=>chats.map(data=>({name:'story.jsonl',data:jsonl(data)}));
-  return {files,writes,run:(...chats)=>send(items(chats)),
-    withCard:(...chats)=>send([{name:'AI.png',data:new Uint8Array([1])},...items(chats)])};
+  return {files,writes,excerpts,run:(...chats)=>send(items(chats),opts.preview),
+    withCard:(...chats)=>send([{name:'AI.png',data:new Uint8Array([1])},...items(chats)],opts.preview)};
 }
 
 test('new card without chat directory, repeat and append',async()=>{
@@ -206,6 +206,80 @@ test('bulk links siblings sharing the same fork point',async()=>{
   assert.equal(f.files.size,3);
   assert.equal(f.files.get(f.writes[0])[2].extra.branches.length,2);
 });
+test('hidden first message on branch four still matches beyond the 110-message split',async()=>{
+  const prefix=Array.from({length:110},(_,i)=>String.fromCharCode(0x400+i)).join('');
+  function branch(tail){
+    const data=chat(prefix+tail,{branch_id:'branch-04',parent_branch_id:'branch-01',branch_number:4});
+    data[1].extra.crushon.role=2;
+    if(data[112]) data[112].is_user=true;
+    return data;
+  }
+  const old=branch('D');
+  old[1].is_system=true;
+  old[1].extra.crushon.role='2';
+  const initial={Parent:branch('A'),Second:branch('B'),Third:branch('C'),Fourth:old};
+  const parent=branch('A');
+  Object.assign(parent[0].chat_metadata.crushon,{branch_id:'branch-01',parent_branch_id:null,branch_number:1});
+  const incoming=branch('DEF');
+  const preview=fixture(initial,{preview:true});
+  assert.match((await preview.run(parent,incoming)).text,/Appended 2 messages to Fourth/);
+  assert.deepEqual(preview.writes,[]);
+  const live=fixture(initial);
+  assert.deepEqual((await live.run(parent,incoming)).out.failed,[]);
+  assert.deepEqual(live.writes,['Fourth']);
+  assert.deepEqual(live.files.get('Fourth').slice(1,112),old.slice(1));
+  assert.equal((await live.run(incoming)).out.chatsHad,1);
+});
+test('visibility cannot mask a changed speaker, source role, missing role or edited text',async()=>{
+  for(const [edit,reason] of [
+    [r=>r.is_user=true,/different speakers/],
+    [r=>r.extra.crushon.role=3,/different CrushOn roles/],
+    [r=>delete r.extra.crushon.role,/cannot verify/],
+    [r=>r.mes='Edited',/different message text/],
+  ]){
+    const old=chat('AB'), next=chat('ABC');
+    old[1].is_system=true;
+    old[1].extra.crushon.role=next[1].extra.crushon.role=2;
+    edit(old[1]);
+    const f=fixture({Original:old});
+    assert.match((await f.run(next)).text,reason);
+    assert.deepEqual(f.writes,[]);
+  }
+});
+test('an extended fourth branch beats a tied parent; other links are metadata only',async()=>{
+  const initial={Parent:chat('ABC')};
+  const incoming=[chat('ABC',{branch_id:'b1'})];
+  for(const [i,path] of ['ABD','ABE','AB'].entries()){
+    const file='Branch #'+(i+2);
+    const marker={file:'Parent',index:2,id:'B',child:file};
+    initial[file]=chat(path,{sync_parent:marker,sync_count:path.length,sync_last_id:path.at(-1)});
+    initial[file][0].chat_metadata.integrity=file;
+    (initial.Parent[2].extra.branches??=[]).push(file);
+    incoming.push(chat(i===2?'ABFG':path,{branch_id:'b'+(i+2),parent_branch_id:'b1',branch_number:i+2}));
+  }
+  const preview=fixture(initial,{preview:true});
+  const result=await preview.run(...incoming);
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Appended 2 messages to Branch #4/);
+  assert.doesNotMatch(result.text,/Branched /);
+  assert.deepEqual(preview.writes,[]);
+  const live=fixture(initial);
+  assert.deepEqual((await live.run(...incoming)).out.failed,[]);
+  assert.deepEqual(live.writes,['Branch #2','Branch #3','Branch #4']);
+  assert.deepEqual(live.files.get('Branch #4').slice(-2).map(r=>r.mes),['F','G']);
+  assert.equal((await live.run(...incoming)).out.chatsHad,4);
+});
+test('an already matched endpoint stays intact when another sibling arrives',async()=>{
+  const child=chat('AB',{sync_parent:{linked:true}});
+  const f=fixture({Parent:chat('ABC'),Child:child},{preview:true});
+  const result=await f.run(chat('ABC',{branch_id:'b1'}),chat('AB',{branch_id:'b2'}),
+    chat('ABD',{branch_id:'b3',parent_branch_id:'b1'}));
+  assert.match(result.text,/Branched Parent/);
+  assert.match(result.text,/Comparison for b3:/);
+  assert.match(result.text,/Parent: 2 shared, different message IDs \(selected\)/);
+  assert.match(result.text,/Child: 2 shared, ST ended/);
+  assert.deepEqual(f.writes,[]);
+});
 test('preview simulates writes without touching ST',async()=>{
   const f=fixture({Old:chat('AB')},{preview:true});
   const result=await f.run(chat('ABC'),chat('ABD'));
@@ -296,6 +370,98 @@ test('a shared character greeting without an ID can precede a verified message',
   assert.deepEqual((await f.run(incoming)).out.failed,[]);
   assert.deepEqual(f.writes,['Renamed']);
   assert.deepEqual(f.files.get('Renamed')[1],greeting);
+});
+
+function withGreeting(data,mes){
+  data.splice(1,0,{mes,is_user:false,extra:{crushon:{source:'character_greeting',message_id:null}}});
+  return data;
+}
+test('persona sync and changed card greeting: append a turn to five branches across two chats',async()=>{
+  const files={}, incoming=[];
+  for(const id of 'BCDEF'){
+    const opts={chat_id:id==='B'?'other':'story'};
+    const old=withGreeting(chat('A'+id,opts),'Hello, previous persona');
+    old[0].user_name='unused';
+    old[0].chat_metadata.crushon.sync_count=3;
+    Object.assign(old[2],{is_user:true,name:'New persona',force_avatar:'avatar.png'});
+    files[id]=old;
+    const next=withGreeting(chat('A'+id+'GH',opts),'Hello, {{user}}');
+    next[2].is_user=next[4].is_user=true;
+    incoming.push(next);
+  }
+  const f=fixture(files);
+  assert.deepEqual((await f.run(...incoming)).out.failed,[]);
+  assert.deepEqual(f.writes,Object.keys(files));
+  for(const [id,data] of f.files){
+    assert.deepEqual(data.slice(1,4),files[id].slice(1));
+    assert.deepEqual(data.slice(4).map(r=>r.mes),['G','H']);
+  }
+  assert.equal((await f.run(...incoming)).out.chatsHad,5);
+});
+for(const oldGreeting of [true,false]) test('different greeting offsets preserve counts and fork links: '+oldGreeting,async()=>{
+  const old=chat('AB',{sync_count:oldGreeting?3:2});
+  if(oldGreeting) withGreeting(old,'Old');
+  const next=text=>oldGreeting?chat(text):withGreeting(chat(text),'New');
+  const f=fixture({Parent:old});
+  assert.deepEqual((await f.run(next('ABC'),next('ABCD'))).out.failed,[]);
+  const parent=f.files.get('Parent');
+  assert.equal(parent[0].chat_metadata.crushon.sync_count,parent.length-1);
+  assert.deepEqual(parent.slice(-2).map(r=>r.mes),['C','D']);
+  assert.deepEqual((await f.run(next('ABE'))).out.failed,[]);
+  const child=f.writes[2];
+  assert.deepEqual(f.files.get('Parent')[oldGreeting?3:2].extra.branches,[child]);
+  assert.equal(f.files.get(child)[0].chat_metadata.crushon.sync_parent.linked,true);
+});
+test('allow an exact previous persona expansion but not edits to an identified greeting',async()=>{
+  const old=chat('AB'), next=chat('ABC');
+  old[0].user_name='Dana';
+  old[1].mes='AI welcomes Dana';
+  next[1].mes='{{char}} welcomes {{user}}';
+  const f=fixture({Original:old});
+  assert.deepEqual((await f.run(next)).out.failed,[]);
+  assert.equal(f.files.get('Original')[1].mes,old[1].mes);
+  old[1].mes='AI welcomes Dana with edits';
+  const edited=fixture({Original:old});
+  const result=await edited.run(next);
+  assert.match(result.text,/different message text at conversation row 1/);
+  assert.doesNotMatch(result.text,/Dana/);
+  assert.deepEqual(edited.writes,[]);
+});
+test('infer a lost persona only at source slots, preserving old text and expanding new swipes',async()=>{
+  const old=chat('AB'), next=chat('ABC');
+  old[0].user_name='unused';
+  old[1].mes='AI: Welcome, Alex Lee! Hello Alex Lee.';
+  next[1].mes='{{char}}: Welcome, {{ User }}! Hello {{user}}.';
+  next[3].mes='Bye {{user}}';
+  next[3].swipes=['Bye {{user}}','See you {{user}}'];
+  const opts={preview:true}, f=fixture({Original:old},opts);
+  assert.match((await f.run(next)).text,/1 matched via \{\{user\}\}/);
+  assert.deepEqual(f.excerpts(),[]);
+  assert.deepEqual(f.writes,[]);
+  opts.preview=false;
+  assert.match((await f.run(next)).text,/Appended 1/);
+  const saved=f.files.get('Original');
+  assert.equal(saved[1].mes,old[1].mes);
+  assert.equal(saved[3].mes,'Bye User');
+  assert.deepEqual(saved[3].swipes,['Bye User','See you User']);
+  assert.equal(next[3].mes,'Bye {{user}}');
+});
+test('preview explains text differences without leaking excerpts into the report',async()=>{
+  const old=chat('AB'), next=chat('ABC');
+  old[1].mes='Hello Dana, bye Jess!';
+  next[1].mes='Hello {{user}}, bye {{user}}!';
+  const f=fixture({Original:old},{preview:true});
+  const result=await f.run(next);
+  assert.match(result.text,/first difference at 7/);
+  assert.match(result.text,/source contains \{\{user\}\}/);
+  assert.doesNotMatch(JSON.stringify(result),/Dana|Jess/);
+  assert.match(f.excerpts()[0],/Dana/);
+  assert.deepEqual(f.writes,[]);
+});
+test('a synthetic greeting never substitutes for a matching message ID',async()=>{
+  const f=fixture({Original:withGreeting(chat('AB'),'Hello')});
+  assert.match((await f.run(withGreeting(chat('CD'),'Hello'))).text,/different message IDs/);
+  assert.deepEqual(f.writes,[]);
 });
 
 test('shared character-wide memory alone cannot identify a branch point',async()=>{

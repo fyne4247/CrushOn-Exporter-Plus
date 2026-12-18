@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter Plus v3
 // @namespace    co-export-plus
-// @version      3.0.1
+// @version      3.0.6
 // @description  Export selected CrushOn chats, introductions and character cards, preview SillyTavern updates, and link diverging storylines as branches.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -52,7 +52,8 @@
   // Uses SillyTavern's own HTTP API (/csrf-token, /api/characters/import,
   // /api/chats/save), so it needs no file paths, only the ST address.
   // ====================================================================
-  let stPreview=false, stSending=false;
+  let stSending=false;
+  let lastPreviewExcerpts=null; // An empty array means preview ran without text mismatches.
   const ST = {
     url: String(coGetValue('co_st_url', 'http://127.0.0.1:8000') || '').replace(/\/+$/, ''),
     enabled: coGetValue('co_st_enabled', false) === true,
@@ -219,14 +220,72 @@
   // Standalone comparison. No browser, network or extension dependencies.
   const stSource = data => data[0]?.chat_metadata?.crushon;
   const stId = row => row?.extra?.crushon?.message_id;
-  function stSameRow(a,b){
-    const x=a.extra?.crushon, y=b.extra?.crushon;
-    return !!x && !!y && a.mes===b.mes && a.is_user===b.is_user &&
-      !!a.is_system===!!b.is_system && x.parent_message_id===y.parent_message_id &&
-      (stId(a) ? stId(a)===stId(b) : !stId(b) && x.source==='character_greeting' && x.source===y.source);
+  // The optional card greeting is display text, not part of the conversation tree.
+  const stStart = data => !stId(data[1]) && data[1]?.extra?.crushon?.source==='character_greeting' ? 2 : 1;
+  function stMatchesPersona(text,raw,previousUser,character){
+    const parts=raw.split(/\{\{\s*user\s*\}\}/gi);
+    if(parts.length===1) return false;
+    // ST can replace user_name with "unused" on save. Infer the old name
+    // from the fixed text and slot count, then verify the entire expansion.
+    const fixed=stExpandMacros(raw,'',character);
+    const width=(text.length-fixed.length)/(parts.length-1);
+    if(!Number.isInteger(width) || width<1) return false;
+    const offset=stExpandMacros(parts[0],'',character).length;
+    const name=text.slice(offset,offset+width);
+    if(name!=='User' && !(previousUser && previousUser!=='unused' && name===previousUser)){
+      if(!fixed.trim() || width>100 || /[\r\n]/.test(name) || name!==name.trim()) return false;
+      // At an open edge there is no delimiter separating a multi-word name
+      // from an edit. Don't swallow surrounding prose as part of the name.
+      if(parts.length===2 && (!parts[0] || !parts[1]) && /\s/.test(name)) return false;
+    }
+    return stExpandMacros(raw,name,character)===text;
   }
 
-  function stPlan(data, candidates){
+  function stMismatch(a,b,raw,previousUser,character){
+    if(!a || !b) return 'history ended';
+    const x=a.extra?.crushon, y=b.extra?.crushon;
+    if(!stId(a) || !stId(b)) return 'missing message ID';
+    if(stId(a)!==stId(b)) return 'different message IDs';
+    if(x.parent_message_id!==y.parent_message_id) return 'different parent IDs';
+    if(a.is_user!==b.is_user) return `different speakers (ST is_user=${a.is_user}, incoming is_user=${b.is_user})`;
+    // ST uses is_system for /hide and /unhide too. Only disregard a visibility
+    // difference when the original CrushOn roles independently agree.
+    const savedRole=String(x.role ?? ''), sourceRole=String(y.role ?? '');
+    if(savedRole && sourceRole && savedRole!==sourceRole) return 'different CrushOn roles';
+    if(!!a.is_system!==!!b.is_system && (!savedRole || !sourceRole))
+      return 'different is_system flags; cannot verify original role';
+    if(a.mes===b.mes) return '';
+    if(stMatchesPersona(a.mes,raw,previousUser,character)) return '';
+    return 'different message text';
+  }
+
+  function stTextDifference(saved,incoming,raw,label,excerpts){
+    const a=saved.mes, b=incoming.mes;
+    let pos=0;
+    while(pos<a.length && pos<b.length && a[pos]===b[pos]) pos++;
+    let suffix=0;
+    while(suffix<Math.min(a.length,b.length)-pos && a.at(-1-suffix)===b.at(-1-suffix)) suffix++;
+    const notes=[];
+    if(a.replace(/\r\n?/g,'\n')===b.replace(/\r\n?/g,'\n')) notes.push('line endings only');
+    else if(a.replace(/\s/g,'')===b.replace(/\s/g,'')) notes.push('whitespace only');
+    else if(a.normalize()===b.normalize()) notes.push('Unicode normalization only');
+    if(/\{\{\s*user\s*\}\}/i.test(raw)) notes.push('source contains {{user}}');
+    if(/\{\{\s*char\s*\}\}/i.test(raw)) notes.push('source contains {{char}}');
+    if(saved.swipes?.includes(b)) notes.push('incoming text matches an ST swipe');
+    if(incoming.swipes?.includes(a)) notes.push('ST text matches an incoming swipe');
+    if(!!saved.is_system!==!!incoming.is_system) notes.push('visibility differs');
+    const info=`ST ${a.length} vs incoming ${b.length} characters; first difference at ${pos+1}; `+
+      `changed span ${a.length-pos-suffix} vs ${b.length-pos-suffix}`+
+      (notes.length?'; '+notes.join('; '):'');
+    // Keep bounded context only, outside the send report and download archives.
+    if(excerpts.length<20){
+      const sample=s=>JSON.stringify(s.slice(Math.max(0,pos-35),pos+65));
+      excerpts.push(`${label}\n${info}\nST: ${sample(a)}\nIncoming: ${sample(b)}`);
+    }
+    return info;
+  }
+
+  function stPlan(data, candidates, sourceRows,run){
     const cm=stSource(data);
     if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || cm.complete!==true ||
        cm.stopped_early || cm.incomplete_ancestry || cm.truncated_tail)
@@ -242,36 +301,62 @@
     }
     if(!ids.size) throw new Error('No identified messages');
     if(!candidates.length) return {action:'create'};
+    const start=stStart(data);
     const ranked=candidates.map(target=>{
       const old=target.data, prev=stSource(old);
       if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id || prev.complete!==true ||
         (prev.skip_continue!=null && prev.skip_continue!==cm.skip_continue))
         throw new Error('Different capture settings or incomplete history in '+target.file);
-      let shared=0;
-      while(old[shared+1] && data[shared+1] && stSameRow(old[shared+1],data[shared+1])) shared++;
-      return {target,shared};
+      const oldStart=stStart(old);
+      let personaMatches=0;
+      for(let shared=0;;shared++){
+        const index=oldStart+shared-1, incoming=start+shared-1;
+        const reason=stMismatch(old[index+1],data[incoming+1],sourceRows[incoming]?.mes,
+          old[0].user_name,data[0].character_name);
+        if(reason) return {target,shared,reason,index,incoming,personaMatches};
+        if(old[index+1].mes!==data[incoming+1].mes) personaMatches++;
+      }
     }).sort((a,b)=>b.shared-a.shared);
-    const exact=ranked.find(m=>m.shared===data.length-1 && m.shared===m.target.data.length-1);
+    if(run.preview){
+      const branch=cm.branch_id || 'incoming chat';
+      const lines=ranked.map(m=>{
+        const name=m.target.file;
+        const why=m.incoming===data.length-1 && m.index===m.target.data.length-1 ? 'exact match'
+          : m.incoming===data.length-1 ? 'CrushOn ended; ST continued'
+          : m.index===m.target.data.length-1 ? 'ST ended' : m.reason;
+        let detail=`  ${name}: ${m.shared} shared, ${why}`;
+        if(m.personaMatches) detail+=`; ${m.personaMatches} matched via {{user}}`;
+        if(why==='different message text'){
+          const label=`${branch} vs ${name} · ST row ${m.index+1}, incoming row ${m.incoming+1}`;
+          detail+=`\n    ST row ${m.index+1}, incoming row ${m.incoming+1} (IDs, parent and speaker match): `+
+            stTextDifference(m.target.data[m.index+1],data[m.incoming+1],sourceRows[m.incoming].mes,label,run.excerpts);
+        }
+        return detail;
+      });
+      run.comparisons.push({branch,lines,files:ranked.map(m=>m.target.file)});
+    }
+    const exact=ranked.find(m=>m.incoming===data.length-1 && m.index===m.target.data.length-1);
     if(exact) return {...exact,action:'unchanged'};
     const best=ranked.filter(m=>m.shared===ranked[0].shared);
-    // A previously created ST-only fork can end exactly at the split.
-    // For bulk trees, a parent resolved in this same send also breaks ties.
+    // A child saved at the split can now have its own continuation. Prefer
+    // that endpoint over a tied parent, unless already matched in this batch.
     const preferred=best.filter(m=>m.target.batchBranch && m.target.batchBranch===cm.parent_branch_id);
-    const endpoints=best.filter(m=>m.target.data.length===m.shared+1 && stSource(m.target.data).sync_parent);
-    const choices=preferred.length===1 ? preferred : endpoints.length===1 ? endpoints : best;
-    const {target,shared}=choices[0];
-    if(!shared || !stId(data[shared]) || data[shared].extra.crushon.memory) throw new Error('No verified common message');
+    const endpoints=best.filter(m=>!m.target.batchBranch && m.target.data.length===m.index+1 && stSource(m.target.data).sync_parent);
+    const choices=endpoints.length ? endpoints : preferred.length===1 ? preferred : best;
+    const match=choices[0], {target,shared,index,incoming,reason}=match;
+    if(!shared || data[incoming].extra.crushon.memory)
+      throw new Error(`No verified common message: ${reason} at conversation row ${shared+1}${shared?' after memory rows':''}`);
     if(choices.length!==1) throw new Error('Multiple equally close chats. No changes made.');
     const old=target.data, prev=stSource(old);
-    if(shared===old.length-1){
+    if(index===old.length-1){
       const last=prev.sync_last_id || prev.leaf_message_id;
-      if(!last || last!==stId(old.at(-1)) || (prev.sync_count && prev.sync_count!==shared))
+      if(!last || last!==stId(old.at(-1)) || (prev.sync_count && prev.sync_count!==index))
         throw new Error('Cannot verify the previous endpoint. Check for deleted messages in '+target.file);
-      return {target,shared,action:'append'};
+      return {...match,action:'append'};
     }
-    if(shared===data.length-1 && old.slice(shared+1).some(stId))
+    if(incoming===data.length-1 && old.slice(index+1).some(stId))
       throw new Error('CrushOn history may have been shortened. Check '+target.file);
-    return {target,shared,action:'branch'};
+    return {...match,action:'branch'};
   }
 
   // Read raw JSONL. ST's normal chat reader silently skips damaged lines.
@@ -349,7 +434,11 @@
       return row;
     });
     const data=[header,...rows];
-    const {target,shared,action}=stPlan(data,candidates);
+    const {target,index,incoming,action}=stPlan(data,candidates,ch.rows,run);
+    if(run.preview && target){
+      const comparison=run.comparisons.at(-1);
+      comparison.lines[comparison.files.indexOf(target.file)]+=' (selected)';
+    }
     const sync={sync_count:rows.length,sync_last_id:stId(rows.at(-1))};
     function approve(item){
       if(run.preview || item.createdHere) return;
@@ -388,7 +477,7 @@
       const parent=candidates.find(c=>c.file===marker.file && c!==target);
       // Without a verified fork row, a link could land in the wrong chat or message, so write none.
       if(!parent || !marker.id || stId(parent.data[marker.index])!==marker.id ||
-         stId(target.data[marker.index])!==marker.id)
+         stId(target.data[marker.child_index ?? marker.index])!==marker.id)
         return {warning:'Could not link '+target.file+' from its original chat '+marker.file+
           '. The original was renamed or deleted in ST, or a message before the fork point changed. Add the link in ST if you want it.'};
       return {linked:true,added:await link(parent,marker.index,target.file)};
@@ -400,16 +489,18 @@
       // Record the finished link even when the parent already had it, e.g. after a failed marker save.
       if(!repair?.linked) return '';
       await replace(target,markLinked(target));
-      return repair.added ? 'Repaired branch link to '+target.file : 'Recorded finished branch link in '+target.file;
+      return repair.added ? 'Repaired branch link to '+target.file : 'Recorded finished branch link in '+target.file+' (metadata only)';
     }
     if(action==='append'){
       // Appending to the branch does not need its parent, so a stale parent only warns.
       const repair=await repairParent();
       const [original]=repair?.linked ? markLinked(target) : target.data, meta=original.chat_metadata;
+      const added=rows.slice(incoming);
+      sync.sync_count=index+added.length;
       const updated={...original,chat_metadata:{...meta,crushon:{...meta.crushon,...sync,leaf_message_id:cm.leaf_message_id}}};
-      await replace(target,[updated,...target.data.slice(1),...rows.slice(shared)]);
+      await replace(target,[updated,...target.data.slice(1),...added]);
       if(repair?.warning) run.warnings.push(repair.warning+' New messages were still appended to '+target.file+'.');
-      return (repair?.added ? 'Repaired branch link to '+target.file+'. ' : '')+'Appended '+(rows.length-shared)+' messages to '+target.file;
+      return (repair?.added ? 'Repaired branch link to '+target.file+'. ' : '')+'Appended '+added.length+' messages to '+target.file;
     }
     const base=Array.from(stSafeName(card.name)).slice(0,42).join('')+' - '+stStamp(ch.header.create_date || ch.header.chat_metadata.exported_at);
     let num=target ? Math.max(2,cm.branch_number||2) : 1;
@@ -418,9 +509,9 @@
     const meta={...header.chat_metadata,integrity:crypto.randomUUID(),crushon:{...cm,...sync}};
     if(target){
       approve(target);
-      if(!Array.isArray(target.data[shared].extra?.branches ?? [])) throw new Error('Invalid branch list in '+target.file);
+      if(!Array.isArray(target.data[index].extra?.branches ?? [])) throw new Error('Invalid branch list in '+target.file);
       meta.main_chat=target.data[0].chat_metadata.main_chat || target.file;
-      meta.crushon.sync_parent={file:target.file,index:shared,id:stId(data[shared]),child:meta.integrity};
+      meta.crushon.sync_parent={file:target.file,index,child_index:incoming,id:stId(data[incoming]),child:meta.integrity};
     }
     header.chat_metadata=meta;
     if(!run.preview){
@@ -432,17 +523,17 @@
     const entry={file,data,cm:meta.crushon,createdHere:true,batchBranch:cm.branch_id};
     library.entries.push(entry);
     if(!target) return 'Created '+file;
-    try{ await link(target,shared,file); }
+    try{ await link(target,index,file); }
     catch(e){ throw new Error('Created '+file+' but could not link from '+target.file+'. Retry this export. '+e.message); }
     try{ await replace(entry,markLinked(entry)); }
     catch(e){ throw new Error('Branched '+target.file+' → '+file+' and linked it, but could not record the finished link in '+file+'. '+e.message); }
-    return 'Branched '+target.file+' after message '+shared+' → '+file;
+    return 'Branched '+target.file+' after message '+index+' → '+file;
   }
 
   // items: [{name, data}] from any export path. Returns a short text report.
-  async function stSendEntries(items){
+  async function stSendEntries(items,preview=false){
     // newCards: avatars of cards imported in this send whose chats folder ST has not created yet.
-    const generation=ST.generation, run={preview:stPreview,newCards:new Set(),warnings:[]};
+    const generation=ST.generation, run={preview,newCards:new Set(),warnings:[],comparisons:[],excerpts:[]};
     const call=async(path,json)=>{
       if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed. Retry.');
       const result=await stCall(path,{json});
@@ -516,6 +607,11 @@
     }catch(e){
       out.failed.push(String(e?.message || e));
     }finally{ stSending=false; }
+    if(preview){
+      lastPreviewExcerpts=run.excerpts;
+      out.comparisons=run.comparisons.map(c=>[`Comparison for ${c.branch}:`,...c.lines].join('\n'));
+      out.hasExcerpts=!!run.excerpts.length;
+    }
     return stSendReport(out);
   }
 
@@ -536,6 +632,8 @@
       lines.push(`${out.failed.length} problem(s) sending to SillyTavern:`);
       out.failed.forEach(f => lines.push('– ' + f));
     }
+    if(out.comparisons?.length) lines.push('',...out.comparisons);
+    if(out.hasExcerpts) lines.push('Debug → Inspect text differences for private excerpts (first 20).');
     return {text: lines.join('\n'), out};
   }
 
@@ -712,11 +810,6 @@
     if(imgBtn) imgBtn.textContent = 'Restore missing pictures: ' + (IMAGE_FIX_ENABLED ? 'ON' : 'OFF');
     const branchBtn=$('#coToggleBranches');
     if(branchBtn) branchBtn.textContent = 'Include branches: ' + (INCLUDE_BRANCHES ? 'ON' : 'OFF');
-    const previewBtn=$('#coStPreview');
-    if(previewBtn){
-      previewBtn.textContent='Preview ST changes only: '+(stPreview?'ON':'OFF');
-      previewBtn.setAttribute('aria-pressed',String(stPreview));
-    }
     const regBtn=$('#coToggleRegens');
     if(regBtn) regBtn.textContent = 'Keep regenerations: ' + (KEEP_REGENS ? 'ON' : 'OFF');
     const memBtn=$('#coToggleMemories');
@@ -963,12 +1056,9 @@
         : 'ONE: export the open storyline. Click for ALL.';
     }
     const go = $('#coGo');
-    const preview=stPreview && (sendFormat('chat') || sendFormat('char'));
-    if(go) go.textContent=preview ? '👁' : '↓';
     if(go) go.title = (isCharacterOnlyExport() ? 'Export selected character files'
       : EXPORT_SCOPE==='all' ? 'Export all storylines for this character (.zip)'
       : INCLUDE_BRANCHES ? 'Export all branches of the open storyline (.zip)' : 'Export the visible chat');
-    if(preview && go) go.title='Preview ST changes. Local downloads still run.';
     const master = $('#coMaster');
     if(master) master.textContent = 'Master export: every chat (.zip)';
   }
@@ -1019,7 +1109,7 @@
     const bGo = el('button',{id:'coGo',type:'button',title:'Capture and export selected formats'});
     bGo.className = 'coGo';
     bGo.textContent = '↓';
-    bGo.onclick = exportByScope;
+    bGo.onclick = ()=>exportByScope();
 
     const bScope = el('button',{id:'coScope',type:'button'});
     bScope.onclick = ()=>setScope(EXPORT_SCOPE==='all' ? 'one' : 'all');
@@ -1047,6 +1137,21 @@
 
     const debug = el('div',{class:'coSub'});
     debug.append(
+      Object.assign(mk('Preview ST changes',()=>previewST()),{id:'coStPreview',title:'Run once for ONE, ALL or selected chats. Local downloads still run.'}),
+      mk('Preview ST master export',()=>previewST(true)),
+      mk('Inspect text differences (private)…',()=>{
+        closeMenus();
+        if(!lastPreviewExcerpts) return showPrompt('Run Preview ST changes first.',{cancel:false});
+        if(!lastPreviewExcerpts.length) return showPrompt(
+          'The last preview found no text mismatches to inspect. Matches via {{user}}, new messages and different branch IDs do not produce excerpts.',
+          {cancel:false});
+        showPrompt('Private chat excerpts from the last preview (up to 20). Do not share without reviewing.\n\n'+lastPreviewExcerpts.join('\n\n'),
+          {cancel:false,extra:true,extraText:'Clear excerpts',onExtra:()=>{
+            lastPreviewExcerpts=null;
+            $('#coPromptMsg').textContent='';
+            hidePrompt();
+          }});
+      }),
       mk('Dump character data', probeCharacterData),
       mk('Dump history response', dumpHistoryResponse),
       mk('Calibrate speakers', manualCalibrate)
@@ -1068,7 +1173,6 @@
       head('SILLYTAVERN'),
       Object.assign(mk('', stToggle), {id:'coStEnable'}),
       Object.assign(mk('', stAskUrl), {id:'coStUrl'}),
-      toggle('coStPreview','Show proposed ST changes without sending cards or chats. Local downloads still run.',()=>{ stPreview=!stPreview; updateToolsMenuLabels(); updateScopeLabels(); }),
       Object.assign(mk('Test SillyTavern connection', ()=>stTest()), {id:'coStTest'}),
       divider(true),
       head('OPTIONS'),
@@ -1225,7 +1329,7 @@
       <div class="coHelpBody">
         <h3>The bar</h3>
         <p><b>PNG · JSONL · TXT</b> pick what gets saved: the character card, a SillyTavern chat file, a plain-text transcript. Green = on. Enable the SillyTavern connection in settings to show orange CHAR and CHAT switches for sending cards and chats. They apply to every export and are remembered.</p>
-        <p><b>CHAT</b> checks complete histories against ST, appends missing replies and creates linked branches for different continuations. Close affected chats in ST before syncing. Use <b>Preview ST changes only</b> in settings to check first. Local downloads still run. Preview resets on reload.</p>
+        <p><b>CHAT</b> checks complete histories against ST, appends missing replies and creates linked branches for different continuations. Close affected chats in ST before syncing. Use <b>Debug → Preview ST changes</b> to check once without writing to ST. Local downloads still run. The ↓ button always runs a normal export.</p>
         <p>With only <b>PNG</b> selected on a character page, <b>↓</b> exports one character card with its JSON embedded. Chat and branch settings apply when you select <b>TXT</b> or <b>JSONL</b>.</p>
         <p><b>ONE</b> saves the open storyline. <b>ALL</b> saves every storyline for this character in a .zip. With <b>Include branches</b> off, ONE saves the visible branch and ALL saves the newest branch of each storyline. Turn it on to save every branch of each selected storyline.</p>
         <p>Exports start where the page does: the character's greeting (when CrushOn adds it from the character), then the chat's older messages that CrushOn keeps outside the message tree, then the rest. Works with or without the chat id in the address.</p>
@@ -1234,7 +1338,7 @@
 
         <h3>Export</h3>
         <p><b>Memories:</b> on a memory's page (crushon.ai/memory/…), <b>↓</b> saves that memory. On your account page, <b>↓</b> saves all your memories (private, public and unlisted) as one .zip, a folder per character. CrushOn keeps at most 100 messages per memory; when it lists more for one (say 544), the rest isn't stored, so the file is marked incomplete and keeps CrushOn's summary of it.</p>
-        <p><b>Export selected chats…</b> adds checkboxes to CrushOn chat links. Select a character for all its storylines, uncheck any exceptions, or select individual chats across characters. Export selected uses the toolbar formats, ST preview and branch settings. Account memories are excluded.</p>
+        <p><b>Export selected chats…</b> adds checkboxes to CrushOn chat links. Select a character for all its storylines, uncheck any exceptions, or select individual chats across characters. Choose Preview ST or Export selected. Account memories are excluded.</p>
         <p><b>Master export</b> saves every chat in your Recent list into one .zip, a folder per character: every branch of each chat with <b>Include branches</b> on, or each chat's newest branch with it off. Your memories are added in a Memories/ folder beside Chats/ (turn that off with ⚙ → Include memories in Master export, or save only memories with ⚙ → Memories only), and WARNINGS-AND-ERRORS.txt is included when there are export problems. It asks CrushOn for one thing every ~2 s, so a big account takes several minutes. Keep the tab open. You can stop at any time and keep what was collected. Use a computer; phones can run out of memory.</p>
         <p><b>HTML export (this chat)</b> saves the chat on screen as a styled page for offline reading.</p>
 
@@ -1802,7 +1906,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.0.1'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.0.6'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2704,7 +2808,7 @@
     return true;
   }
 
-  async function exportAllBranches(){
+  async function exportAllBranches(preview=false){
     closeMenus();
     if(noFormatPicked()) return false;
     showPrompt('Reading the full conversation tree…', {ok:false, cancel:false});
@@ -2750,7 +2854,7 @@
     if(card) routeEntry(card, 'png', outputs, remote);
     if(introMode!=='off') manifest.introduction=await addIntroFiles(ctx.route.characterId,outputs);
 
-    const sent=remote.length ? await stSendEntries(remote) : null;
+    const sent=remote.length ? await stSendEntries(remote,preview) : null;
     const stText=sent?.text || '';
     const standalone = onlyPngDownload();
     if(standalone && card){
@@ -2915,8 +3019,9 @@
     const bar=el('div',{id:'coNativeSelection',role:'region','aria-label':'Export selection'});
     const status=el('span',{'aria-live':'polite'});
     const start=el('button',{id:'coExportSelected',type:'button',textContent:'Export selected'});
+    const inspect=el('button',{id:'coPreviewSelected',type:'button',textContent:'Preview ST'});
     const cancel=el('button',{type:'button',textContent:'Cancel'});
-    bar.append(status,start,cancel);
+    bar.append(status,start,inspect,cancel);
     document.body.append(bar);
 
     // The drawer may mount in a portal or replace its contents when a
@@ -2991,7 +3096,7 @@
         ? [whole.size && (whole.size+' whole character(s)'),individual.size && (individual.size+' individual chat(s)'),excluded.size && (excluded.size+' excluded')].filter(Boolean).join(' · ')
         : found ? 'Check characters or storylines to export.' : 'Open CrushOn’s chat selector to choose chats.';
       if(status.textContent!==msg) status.textContent=msg;
-      start.disabled=!whole.size && !individual.size;
+      inspect.disabled=start.disabled=!whole.size && !individual.size;
     }
     let frame=0;
     function schedule(){ if(!frame) frame=requestAnimationFrame(draw); }
@@ -3003,12 +3108,14 @@
       bar.remove();
     }
     cancel.onclick=close;
-    start.onclick=async()=>{
+    start.onclick=()=>submit(false);
+    inspect.onclick=()=>{ if(preparePreview()) submit(true); };
+    async function submit(preview){
       if(noFormatPicked()) return;
       close();
       const go=$('#coGo');
       go.disabled=true;
-      try{ await exportAllChats(null,{whole,individual,excluded,names}); }
+      try{ await exportAllChats(null,{whole,individual,excluded,names},preview); }
       catch(e){ showPrompt('Selected export stopped. '+e.message,{cancel:false}); }
       finally{ go.disabled=false; }
     };
@@ -3096,7 +3203,7 @@
     return !!saved;
   }
 
-  async function exportAllChats(characterId=null, pickChats=false){
+  async function exportAllChats(characterId=null, pickChats=false,preview=false){
     const includeBranches=INCLUDE_BRANCHES;
     const standalone = !!characterId && onlyPngDownload();
     const includeMemories=!characterId && !pickChats && MASTER_MEMORIES && hasDownloads();
@@ -3145,7 +3252,7 @@
         ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
       (characterId || pickChats ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
-      (sendFormat('chat') || sendFormat('char') ? (stPreview ? 'ST preview only. ' : 'SillyTavern sending is on. ') : '')+
+      (sendFormat('chat') || sendFormat('char') ? (preview ? 'ST preview only. ' : 'SillyTavern sending is on. ') : '')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
       {okText:'Start', cancelText:'Cancel', onOK:()=>resolve(true), onCancel:()=>resolve(false)}));
     if(!go){ hidePrompt(); setStatus('bulk export cancelled','warn'); return false; }
@@ -3269,7 +3376,7 @@
     }
     let stText='', stProblems=[];
     if(remote.length && manifestFiles.length){
-      const sent=await stSendEntries(remote);
+      const sent=await stSendEntries(remote,preview);
       stText=sent.text;
       // Keep private ST filenames and server details out of shareable archives.
       stProblems=sent.out.failed.length ? [sent.out.failed.length+' ST operations need review. See the on-screen report.'] : [];
@@ -4220,7 +4327,36 @@
   // Unified capture + export triggered by the ↓ button.
   // ↓ depends on the page: a memory page exports that memory, your account
   // page exports all your memories, a chat exports ONE / ALL storylines.
-  async function exportByScope(){
+  function preparePreview(){
+    closeMenus();
+    if($('#coGo')?.disabled || stSending) return false;
+    if(!sendFormat('chat') && !sendFormat('char')){
+      showPrompt('Connect to SillyTavern and enable CHAT or CHAR before previewing.',{cancel:false});
+      return false;
+    }
+    lastPreviewExcerpts=null;
+    return true;
+  }
+
+  async function previewST(master=false){
+    if(!master && $('#coNativeSelection')){
+      closeMenus();
+      $('#coPreviewSelected')?.click();
+      return;
+    }
+    if(!preparePreview()) return;
+    if(!master && (memoryRouteId() || isAccountPage())){
+      showPrompt('Memories are not sent to ST. Open a character chat or preview the master export.',{cancel:false});
+      return;
+    }
+    if(!master) return exportByScope(true);
+    const go=$('#coGo');
+    go.disabled=true;
+    try{ await exportAllChats(null,false,true); }
+    finally{ go.disabled=false; }
+  }
+
+  async function exportByScope(preview=false){
     if($('#coNativeSelection')){
       $('#coExportSelected')?.click();
       return;
@@ -4228,24 +4364,24 @@
     const memoryHere=memoryRouteId(), accountHere=isAccountPage();
     if(!memoryHere && !accountHere){
       // The card belongs to the character, so it needs no conversation lookup.
-      if(isCharacterOnlyExport() || (EXPORT_SCOPE==='one' && !INCLUDE_BRANCHES)) return captureAndExport();
+      if(isCharacterOnlyExport() || (EXPORT_SCOPE==='one' && !INCLUDE_BRANCHES)) return captureAndExport(preview);
     }
     const go = $('#coGo');
     if(go){ if(go.disabled) return; go.disabled = true; go.classList.add('busy'); }
     try{
       if(memoryHere) await exportMemoryHere();
       else if(accountHere) await exportAllMemories();
-      else if(EXPORT_SCOPE==='one') await exportAllBranches();
+      else if(EXPORT_SCOPE==='one') await exportAllBranches(preview);
       else{
         const characterId=pageCharacterId();
-        if(characterId) await exportAllChats(characterId);
+        if(characterId) await exportAllChats(characterId,false,preview);
         else showPrompt('Open a CrushOn character chat first.', {okText:'ok', cancel:false, onOK:hidePrompt});
       }
     }
     finally{ if(go){ go.disabled = false; go.classList.remove('busy'); } }
   }
 
-  async function captureAndExport(){
+  async function captureAndExport(preview=false){
     closeMenus();
 
     const types=introTypes();
@@ -4382,7 +4518,7 @@
         }
       }
 
-      const sent = remote.length ? await stSendEntries(remote) : null;
+      const sent = remote.length ? await stSendEntries(remote,preview) : null;
       const stText = sent?.text || '';
       const lines=[];
       if(completed.length || remote.length){

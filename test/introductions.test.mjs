@@ -22,7 +22,7 @@ function fixture(chats,{combined=false,histories={},rateLimited=false}={}){
   const noop=()=>{};
   const deps={
     introMode:'both', introTypes:()=>['html','md'], EXPORT_FORMATS:formats, INCLUDE_BRANCHES:false,
-    SCRIPT_VERSION:'test', KEEP_REGENS:false, CARD_KEYS:fields, stPreview:false, location:{origin:'https://mock.invalid'},
+    SCRIPT_VERSION:'test', KEEP_REGENS:false, CARD_KEYS:fields, location:{origin:'https://mock.invalid'},
     sendFormat:()=>false, hasDownloads:()=>true, onlyPngDownload:()=>false, noFormatPicked:()=>false,
     closeMenus:noop, hidePrompt:noop, setStatus:noop, updatePrompt:noop,
     showPrompt:(text,buttons)=>buttons.onOK?.(),

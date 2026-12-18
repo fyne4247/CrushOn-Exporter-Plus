@@ -1,4 +1,4 @@
-# CrushOn Exporter Plus v3.0.1
+# CrushOn Exporter Plus v3.0.6
 
 A userscript that backs up [CrushOn.AI](https://crushon.ai/) chats, memories, and character cards for offline reading or import into SillyTavern.
 
@@ -33,7 +33,7 @@ When you select **TXT**, **JSONL**, or **CHAT**, the chat settings apply.
 
 To export a batch, open **⚙ → Export selected chats…**. In CrushOn’s chat drawer, check a character for all storylines and uncheck any exceptions. You can also start in a storyline panel and check individual chats. Selections carry across characters. **Cancel** clears the selection.
 
-Press **Export selected** to resolve character names and list the chats for whole characters. Review the counts and any skipped selections before pressing **Start**. The batch uses your toolbar formats, branch settings and SillyTavern preview or send settings. It skips account memories. If a name is unavailable, open the character card in the drawer and try again.
+Press **Preview ST** to check the selection without writing to SillyTavern, or **Export selected** to run normally. Review the counts and any skipped selections before pressing **Start**. The batch uses your toolbar formats and branch settings. It skips account memories. If a name is unavailable, open the character card in the drawer and try again.
 
 **TXT** saves a readable transcript. **JSONL** saves a SillyTavern chat with original timestamps where available. **PNG** saves a SillyTavern V2 character card with the profile fields available to your account. Bulk ZIPs include one PNG per character when available and a `manifest.json` describing the export. **ALL**, **Export selected chats** and **Master export** add `WARNINGS-AND-ERRORS.txt` when there are problems or the export stops early.
 
@@ -51,7 +51,7 @@ Every button works independently. For example, select **TXT + CHAR** to download
 
 - When both sends are selected, the card goes first. SillyTavern reuses an existing card with the same CrushOn ID.
 - New chats use SillyTavern’s timestamp naming. Repeat sends use the embedded character, conversation and message IDs, so you can rename a chat in ST.
-- Your active SillyTavern persona name is used for your messages, and `{{user}}`/`{{char}}` are filled in.
+- Direct sends expand `{{user}}` and `{{char}}` in messages and swipes using your ST persona (fallback: `User`) and card name. Local JSONL keeps the original text.
 - Memories are not sent; they stay file-only.
 
 It uses SillyTavern's HTTP API through your userscript manager (tested design: Violentmonkey), so it needs cross-site request permission (`GM_xmlhttpRequest` or `GM.xmlHttpRequest`) and works wherever you can open SillyTavern's address from the same browser. SillyTavern with basic auth or user accounts is not supported yet.
@@ -61,8 +61,8 @@ It uses SillyTavern's HTTP API through your userscript manager (tested design: V
 CHAT works independently of any extension or server plugin. Back up your ST chats and close the affected conversations in **every ST tab** before applying changes. Leave the ST server running.
 
 1. Enable **CHAT** and choose ONE, ALL or Master export as usual.
-2. Turn on **⚙ → Preview ST changes only**. The arrow becomes an eye. Run the export to see the proposed changes. Local downloads still run. Preview skips both ST card uploads and chat writes, so a new character needs an existing ST card for a full preview.
-3. Turn preview off and run again to apply. Reloading the page also turns preview off. The first change to an existing chat asks once for the batch. Cancel skips updates to existing chats. New cards and independent new chats can still be added.
+2. Click **⚙ → Debug → Preview ST changes** to check ONE, ALL or the current selection once. Use **Preview ST master export** for all chats. Local downloads still run. Preview skips both ST card uploads and chat writes, so a new character needs an existing ST card for a full preview.
+3. To apply, run your normal export. **↓ is always a normal export**, not a preview. The first change to an existing chat asks once for the batch. Cancel skips updates to existing chats. New cards and independent new chats can still be added.
 
 | What the exporter finds | Result |
 | --- | --- |
@@ -73,6 +73,14 @@ CHAT works independently of any extension or server plugin. Back up your ST chat
 | Incomplete history, unverifiable endpoint or ambiguous match | Report the problem and leave that chat alone |
 
 The new branch starts with the exported CrushOn messages. The exporter leaves the original MemoryBooks and lorebooks in place. It does not copy or roll back books for the child. Installed ST extensions may act when you open the branch. New inactive swipes on already synced messages are not merged. Keep persona names and the Skip “continue” option consistent to avoid apparent differences.
+
+If preview proposes a new branch, check the comparison below it. It lists how many conversation messages matched each ST chat and why matching stopped. A new branch number is a free filename, not the incoming branch ID. “Recorded finished branch link” only marks an existing link as complete; it does not change the conversation.
+
+After `/persona-sync`, preview before applying changes. User names and avatars do not have to match. If the source contains `{{user}}`, an old name can match at those positions only. The rest of the text must match exactly, and repeated slots must use the same name within a message. Ambiguous cases, such as an unknown multi-word name at the very end of a single-slot template, still count as differences. Appends preserve existing text and optional card greetings.
+
+For a text mismatch, preview shows the first differing position, lengths and clues such as whitespace or a matching swipe. **Debug → Inspect text differences (private)** shows short excerpts from up to 20 mismatches. These stay in memory until cleared, the next preview or a reload. Review them before sharing.
+
+Hiding or unhiding a message in ST does not change its author. If the original CrushOn roles and the speaker flags match, sync can still recognize the message. Appending preserves ST's existing visibility settings.
 
 Only complete message-tree captures can be sent. Local downloads remain available for partial captures. Older exports without identifying metadata may be impossible to recognize. A renamed chat with intact IDs can still match. The exporter cannot reconstruct edits or deletions made before it had a record of them.
 
