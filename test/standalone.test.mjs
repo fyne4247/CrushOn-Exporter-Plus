@@ -748,3 +748,30 @@ test('a card can take the chats of other CrushOn characters through merged_ids',
   const plain=fixture({});
   assert.match((await plain.run(chat('AB',{character_id:'other-id',chat_id:'second'}))).text,/No matching ST card/);
 });
+test('history a new chat was started from takes its dates from the ST chat that holds it and links to it',async()=>{
+  const original=chat('ABC');
+  original.slice(1).forEach((row,i)=>{row.send_date='2026-01-01T00:00:0'+i+'Z';});
+  const incoming=chat('ABYZ',{chat_id:'second'});
+  incoming.slice(1).forEach((row,i)=>{
+    if(i<2){row.send_date='';row.extra.crushon.memory=true;}
+    else row.send_date='2026-02-01T00:00:0'+i+'Z';
+  });
+  const f=fixture({Original:original});
+  assert.deepEqual((await f.run(incoming)).out.failed,[]);
+  const child=f.writes.find(file=>file!=='Original'), data=f.files.get(child);
+  assert.deepEqual(data.slice(1).map(r=>r.send_date),['2026-01-01T00:00:00Z','2026-01-01T00:00:01Z','2026-02-01T00:00:02Z','2026-02-01T00:00:03Z']);
+  assert.equal(data[1].extra.crushon.time_source,'st_copy');
+  assert.equal(data[0].chat_metadata.main_chat,'Original');
+  assert.deepEqual(f.writes,[child]);
+});
+test('history that differs from every ST chat keeps blank dates and no link',async()=>{
+  const original=chat('ABC');
+  original.slice(1).forEach(row=>{row.send_date='2026-01-01T00:00:00Z';});
+  const incoming=chat('AQYZ',{chat_id:'second'});
+  incoming.slice(1,3).forEach(row=>{row.send_date='';row.extra.crushon.memory=true;});
+  const f=fixture({Original:original});
+  assert.deepEqual((await f.run(incoming)).out.failed,[]);
+  const data=f.files.get(f.writes[0]);
+  assert.equal(data[1].send_date,'');
+  assert.equal(data[0].chat_metadata.main_chat,undefined);
+});

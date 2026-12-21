@@ -495,6 +495,39 @@
       throw new Error('Could not verify saved chat '+file+'. Check it in ST.');
   }
 
+  // CrushOn gives the history a chat was started from (its "memory" rows) only a
+  // placeholder time, so those rows are exported without a date. When an ST chat of
+  // this character holds the same messages in the same order, take their dates
+  // from it. Returns that chat's branch parent for linking, or null.
+  async function stBorrowHistory(call,card,rows,library){
+    const first=rows.findIndex(r=>r.extra?.crushon?.memory);
+    if(first<0) return null;
+    let end=first;
+    while(end<rows.length && rows[end].extra?.crushon?.memory) end++;
+    const memory=rows.slice(first,end);
+    if(!memory.some(r=>!r.send_date) || memory.some(r=>!stId(r))) return null;
+    for(const item of library.entries){
+      if(!item.data){
+        item.data=await stRead(call,card,item.file);
+        item.cm=stSource(item.data);
+      }
+      const old=item.data, at=old.findIndex((r,i)=>i>0 && stId(r)===stId(memory[0]));
+      if(at<0 || at+memory.length>old.length) continue;
+      const same=(a,b)=>a.mes===b.mes && !!a.is_user===!!b.is_user;
+      if(!memory.every((r,j)=>stId(old[at+j])===stId(r) && same(old[at+j],r))) continue;
+      const dated=(r,src)=>!r.send_date && src.send_date
+        ? {...r,send_date:src.send_date,extra:{...r.extra,crushon:{...r.extra?.crushon,time_source:'st_copy',st_time_file:item.file}}}
+        : r;
+      memory.forEach((r,j)=>{ rows[first+j]=dated(r,old[at+j]); });
+      // The card greeting just before the history is the same message too.
+      const greeting=rows[first-1];
+      if(greeting?.extra?.crushon?.source==='character_greeting' && at>1 && same(old[at-1],greeting))
+        rows[first-1]=dated(greeting,old[at-1]);
+      return {file:item.file,main:old[0].chat_metadata?.main_chat || item.file};
+    }
+    return null;
+  }
+
   async function stSyncChat(call,card,ch,persona,library,run){
     let {cm}=ch;
     const candidates=[], legacy=[];
@@ -540,6 +573,7 @@
         run.warnings.push(`${ch.name.replace(/^.*\//,'')}: CrushOn returned only the newer part of this chat, so its first ${joined.count} messages come from ST's ${joined.file}.`);
       }
     }
+    const borrowed=await stBorrowHistory(call,card,rows,library);
     const data=[header,...rows];
     const {target,index,incoming,action}=stPlan(data,candidates,sourceRows,run);
     if(run.preview && target){
@@ -619,6 +653,9 @@
       if(!Array.isArray(target.data[index].extra?.branches ?? [])) throw new Error('Invalid branch list in '+target.file);
       meta.main_chat=target.data[0].chat_metadata.main_chat || target.file;
       meta.crushon.sync_parent={file:target.file,index,child_index:incoming,id:stId(data[incoming]),child:meta.integrity};
+    }else if(borrowed && !meta.main_chat){
+      // A chat started from another chat's history is a branch of it.
+      meta.main_chat=borrowed.main;
     }
     header.chat_metadata=meta;
     if(!run.preview){
