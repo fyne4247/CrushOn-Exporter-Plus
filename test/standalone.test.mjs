@@ -23,6 +23,9 @@ function fixture(initial={},opts={}){
       case '/api/characters/all': return opts.newCard && !imported ? [] : Array(opts.cards??1).fill({name:'AI',avatar:'AI.png'});
       case '/api/characters/import': imported=true; return {file_name:'AI'};
       case '/api/characters/chats':
+        if(opts.legacy && !json.simple) return [...Array.from(files,([file,data])=>({file_name:file+'.jsonl',chat_metadata:data[0].chat_metadata})),
+          ...opts.legacy.map(([file,url])=>({file_name:file+'.jsonl',chat_metadata:{imported_from:'crushon.ai',source_url:url}}))];
+        if(opts.legacy) return [...files.keys(),...opts.legacy.map(([file])=>file)].map(file=>({file_name:file+'.jsonl'}));
         // Like ST: {error:true} when the character has no chats folder, checked before `simple`.
         if(!dir) return {error:true};
         return Array.from(files,([file,data])=>({file_name:file+'.jsonl',chat_metadata:json.simple?undefined:data[0].chat_metadata}));
@@ -38,9 +41,9 @@ function fixture(initial={},opts={}){
   }
   // opts.partial: every card is partial; opts.choice: the answer to the partial-card question.
   const asks=[];
-  const {send,excerpts,pending}=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','pngCardPartial','stAsk','window','updatePrompt','crypto',
+  const {send,excerpts,pending}=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','pngCardPartial','stAsk','isContinueText','window','updatePrompt','crypto',
     'let stSending=false,lastPreviewExcerpts=null,stPending=null;'+sender+'; return {send:stSendEntries,excerpts:()=>lastPreviewExcerpts,pending:()=>stPending};')(
-    ST,api,async()=>'User',()=>'bot',()=>'bot',()=>!!opts.partial,async msg=>{asks.push(msg);return opts.choice??'ok';},
+    ST,api,async()=>'User',()=>'bot',()=>'bot',()=>!!opts.partial,async msg=>{asks.push(msg);return opts.choice??'ok';},t=>t.trim().toLowerCase()==='continue',
     {confirm:()=>opts.approve??true},()=>{},webcrypto);
   const items=chats=>chats.map(data=>({name:'story.jsonl',data:jsonl(data)}));
   return {files,writes,excerpts,pending,asks,ST,send:(list,preview=opts.preview)=>send(list,preview),run:(...chats)=>send(items(chats),opts.preview),
@@ -567,6 +570,94 @@ test('partial marker survives the PNG round trip',()=>{
   assert.equal(id(png({data:{extensions:{crushon}}})),crushon.id);
   assert.equal(partial(new Uint8Array([1])),false);
   assert.ok(js.includes('data.extensions.crushon.definition_hidden = true;'));
+});
+test('blank lines around a message and CRLF are not edits',async()=>{
+  const incoming=chat('ABC');
+  incoming[1].mes='\n\nA';
+  incoming[2].mes='B\r\n';
+  const f=fixture({Old:chat('AB')});
+  const result=await f.run(incoming);
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  assert.equal(f.files.get('Old')[1].mes,'A');
+  assert.equal(f.files.get('Old').at(-1).mes,'C');
+});
+test('a line break inside a message is still a difference',async()=>{
+  const incoming=chat('ABC');
+  incoming[1].mes='A\nA';
+  const old=chat('AB'); old[1].mes='AA';
+  const f=fixture({Old:old},{preview:true});
+  assert.match((await f.run(incoming)).text,/different message text/);
+});
+const withContinue=(text,skip)=>{
+  const data=chat(text,{skip_continue:skip});
+  data.forEach(r=>{ if(r.mes==='K'){ r.mes='continue'; r.is_user=true; } });
+  return data;
+};
+test('mixed Skip "continue" settings are fine when the chat has no "continue" messages',async()=>{
+  const f=fixture({Old:chat('AB',{skip_continue:false})});
+  const result=await f.run(chat('ABC',{skip_continue:true}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+});
+test('mixed Skip "continue" settings name the setting when "continue" messages exist',async()=>{
+  const f=fixture({Old:withContinue('AKB',false)});
+  const result=await f.run(chat('ABC',{skip_continue:true}));
+  assert.equal(result.out.failed.length,1);
+  assert.match(result.text,/Skip "continue" messages OFF; this export has it ON[\s\S]*to OFF and retry/);
+  assert.deepEqual(f.writes,[]);
+});
+test('a branch whose own path is whole syncs even when the tree has a gap',async()=>{
+  const f=fixture({Old:chat('AB',{complete:false,path_complete:true})});
+  const result=await f.run(chat('ABC',{complete:false,path_complete:true}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  const orphan=await f.run(chat('Z',{chat_id:'other',complete:false,path_complete:false,incomplete_ancestry:true}));
+  assert.match(orphan.text,/Need a complete CrushOn message tree/);
+});
+test('tied ST chats that each continued past CrushOn branch from the first',async()=>{
+  const f=fixture({One:chat('ABX',{leaf_message_id:'B'}),Two:chat('ABX',{leaf_message_id:'B'})});
+  const result=await f.run(chat('AB'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Branched (One|Two) after message 2/);
+});
+test('tied ST chats that differ in CrushOn messages are still ambiguous',async()=>{
+  const a=chat('ABC'), b=chat('ABD');
+  const f=fixture({One:a,Two:b});
+  assert.match((await f.run(chat('ABE'))).text,/Multiple equally close chats/);
+});
+const ownUrl='https://crushon.ai/character/bot/chat/0f0f0f0f-1111-2222-3333-444444444444';
+test('an older export of a different chat no longer blocks the character',async()=>{
+  const f=fixture({},{legacy:[['Legacy',ownUrl.replace('0f0f0f0f','1e1e1e1e')]]});
+  const result=await f.run(chat('AB',{chat_id:'0f0f0f0f-1111-2222-3333-444444444444'}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.asks,[]);
+  assert.match(result.text,/Created/);
+});
+for(const [label,url] of [['the same chat',ownUrl],['an unknown chat','https://crushon.ai/character/bot/chat?from=x']]){
+  test('an older export of '+label+' asks once before creating copies',async()=>{
+    const f=fixture({},{legacy:[['Legacy',url]],choice:'cancel'});
+    const id='0f0f0f0f-1111-2222-3333-444444444444';
+    const result=await f.run(chat('AB',{chat_id:id}),chat('CD',{chat_id:id,branch_id:'b2',branch_number:2}));
+    assert.equal(f.asks.length,1);
+    assert.match(f.asks[0],/older exports without message IDs[\s\S]*Legacy/);
+    assert.equal(result.out.failed.length,2);
+    assert.match(result.text,/Not created: .*Legacy/);
+    assert.deepEqual(f.writes,[]);
+    const yes=fixture({},{legacy:[['Legacy',url]],choice:'ok'});
+    assert.match((await yes.run(chat('AB',{chat_id:id}))).text,/Created/);
+    const preview=fixture({},{legacy:[['Legacy',url]],preview:true});
+    const shown=await preview.run(chat('AB',{chat_id:id}));
+    assert.deepEqual(preview.asks,[]);
+    assert.match(shown.text,/Created[\s\S]*may already be in ST as an older export/);
+  });
+}
+test('preview shows chats for a card it would add as created',async()=>{
+  const f=fixture({},{newCard:true,preview:true});
+  const result=await f.withCard(chat('AB'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Created AI - /);
+  assert.deepEqual(f.writes,[]);
 });
 test('userscript and manual install copy match',()=>{
   assert.equal(js,readFileSync(new URL('../CrushOn-Exporter-Plus.user.md',import.meta.url),'utf8'));

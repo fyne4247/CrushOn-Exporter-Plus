@@ -244,6 +244,9 @@
     return stExpandMacros(raw,name,character)===text;
   }
 
+  // Blank lines or spaces around a message, and CRLF vs LF, are not edits.
+  const stLoose = s => String(s ?? '').replace(/\r\n?/g, '\n').trim();
+
   function stMismatch(a,b,raw,previousUser,character){
     if(!a || !b) return 'history ended';
     const x=a.extra?.crushon, y=b.extra?.crushon;
@@ -257,8 +260,8 @@
     if(savedRole && sourceRole && savedRole!==sourceRole) return 'different CrushOn roles';
     if(!!a.is_system!==!!b.is_system && (!savedRole || !sourceRole))
       return 'different is_system flags; cannot verify original role';
-    if(a.mes===b.mes) return '';
-    if(stMatchesPersona(a.mes,raw,previousUser,character)) return '';
+    if(a.mes===b.mes || stLoose(a.mes)===stLoose(b.mes)) return '';
+    if(typeof raw==='string' && stMatchesPersona(stLoose(a.mes),stLoose(raw),previousUser,character)) return '';
     return 'different message text';
   }
 
@@ -288,9 +291,14 @@
     return info;
   }
 
+  // path_complete: this branch's own root-to-leaf path is whole, even if
+  // CrushOn left out messages elsewhere in the tree.
+  const stComplete = cm => cm?.complete===true || cm?.path_complete===true;
+  const stHasContinue = data => data.slice(1).some(r=>r.is_user && stId(r) && isContinueText(r.mes));
+
   function stPlan(data, candidates, sourceRows,run){
     const cm=stSource(data);
-    if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || cm.complete!==true ||
+    if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || !stComplete(cm) ||
        cm.stopped_early || cm.incomplete_ancestry || cm.truncated_tail)
       throw new Error('Need a complete CrushOn message tree. Save a local JSONL for partial captures.');
     const ids=new Set();
@@ -307,9 +315,12 @@
     const start=stStart(data);
     const ranked=candidates.map(target=>{
       const old=target.data, prev=stSource(old);
-      if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id || prev.complete!==true ||
-        (prev.skip_continue!=null && prev.skip_continue!==cm.skip_continue))
+      if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id || !stComplete(prev))
         throw new Error('Different capture settings or incomplete history in '+target.file);
+      // Mixed Skip "continue" settings only matter when the side that kept
+      // "continue" messages actually has some.
+      if(prev.skip_continue!=null && !!prev.skip_continue!==!!cm.skip_continue && stHasContinue(prev.skip_continue ? data : old))
+        throw new Error(`${target.file} was saved with Skip "continue" messages ${prev.skip_continue?'ON':'OFF'}; this export has it ${cm.skip_continue?'ON':'OFF'}, and "continue" messages make them differ. Set ⚙ → Skip "continue" messages to ${prev.skip_continue?'ON':'OFF'} and retry.`);
       const oldStart=stStart(old);
       let personaMatches=0;
       for(let shared=0;;shared++){
@@ -317,7 +328,7 @@
         const reason=stMismatch(old[index+1],data[incoming+1],sourceRows[incoming]?.mes,
           old[0].user_name,data[0].character_name);
         if(reason) return {target,shared,reason,index,incoming,personaMatches};
-        if(old[index+1].mes!==data[incoming+1].mes) personaMatches++;
+        if(stLoose(old[index+1].mes)!==stLoose(data[incoming+1].mes)) personaMatches++;
       }
     }).sort((a,b)=>b.shared-a.shared);
     if(run.preview){
@@ -349,7 +360,10 @@
     const match=choices[0], {target,shared,index,incoming,reason}=match;
     if(!shared || data[incoming].extra.crushon.memory)
       throw new Error(`No verified common message: ${reason} at conversation row ${shared+1}${shared?' after memory rows':''}`);
-    if(choices.length!==1) throw new Error('Multiple equally close chats. No changes made.');
+    // Several ST chats that each hold all of CrushOn's chat and then continue
+    // in ST only: the new branch is the same whichever one it links from.
+    const allCovered=choices.every(m=>m.incoming===data.length-1 && !m.target.data.slice(m.index+1).some(stId));
+    if(choices.length!==1 && !allCovered) throw new Error('Multiple equally close chats. No changes made.');
     const old=target.data, prev=stSource(old);
     if(index===old.length-1){
       const last=prev.sync_last_id || prev.leaf_message_id;
@@ -398,7 +412,7 @@
       const file=item.file_name.slice(0,-6);
       if(!names.has(file)) throw new Error('ST library changed during lookup');
       const meta=item.chat_metadata ?? (await stRead(call,card,file))[0].chat_metadata;
-      if(meta.crushon?.kind!=='memory' && meta.crushon?.capture!=='memory' && (meta.crushon || meta.imported_from==='crushon.ai')) entries.push({file,cm:meta.crushon});
+      if(meta.crushon?.kind!=='memory' && meta.crushon?.capture!=='memory' && (meta.crushon || meta.imported_from==='crushon.ai')) entries.push({file,cm:meta.crushon,url:meta.source_url});
     }
     return {names,entries};
   }
@@ -419,15 +433,31 @@
 
   async function stSyncChat(call,card,ch,persona,library,run){
     const {cm}=ch;
-    const candidates=[];
+    const candidates=[], legacy=[];
     for(const item of library.entries){
-      if(!item.cm?.chat_id) throw new Error('Unidentified CrushOn chat in ST: '+item.file);
+      if(!item.cm?.chat_id){
+        // Older exports carry no message IDs. The chat ID in their source URL,
+        // when there is one, rules them out for other chats.
+        const id=String(item.url||'').match(/\/chat\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i)?.[1]?.toLowerCase();
+        if(!id || id===String(cm.chat_id).toLowerCase()) legacy.push(item.file);
+        continue;
+      }
       if(item.cm.chat_id!==cm.chat_id) continue;
       if(!item.data){
         item.data=await stRead(call,card,item.file);
         item.cm=stSource(item.data);
       }
       candidates.push(item);
+    }
+    if(!candidates.length && legacy.length){
+      const files=legacy.join(', ');
+      if(run.preview) run.warnings.push(`${ch.name.replace(/^.*\//,'')} may already be in ST as an older export without message IDs (${files}). The real send asks before creating a new copy.`);
+      else{
+        if(run.legacyOk===undefined) run.legacyOk=await stAsk(
+          `Some chats may already be in ST as older exports without message IDs, which cannot be matched or updated. First one: ${files}.\n\nCreate new copies of those chats anyway, or skip them? The answer applies to this whole send.`,
+          {okText:'Create copies',cancelText:'Skip them'})==='ok';
+        if(!run.legacyOk) throw new Error(`Not created: ST may already have this chat as an older export without message IDs (${files}). Move that file out of ST's chats folder, or choose Create copies next time.`);
+      }
     }
     const header={...ch.header,user_name:persona,character_name:card.name};
     const rows=ch.rows.map(r=>{
@@ -606,7 +636,12 @@
         if(id && known.has(id)){ out.cardsHad++; continue; }
         if(!run.preview && partial.has(c)) continue;
         try{
-          if(run.preview){ out.cards++; continue; }
+          if(run.preview){
+            out.cards++;
+            // Let this card's chats preview as new chats instead of failing.
+            if(id) known.set(id, {avatar:'\0preview:'+id, name:label(c), previewNew:true});
+            continue;
+          }
           if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed');
           const form = new FormData();
           form.append('avatar', new Blob([c.data], {type: 'image/png'}), stSafeName(c.name.replace(/^.*\//, '')));
@@ -631,7 +666,7 @@
           const card = known.get(String(ch.cm.character_id || '').toLowerCase());
           if(card===null) throw new Error('Multiple ST cards have this CrushOn ID');
           if(!card) throw new Error(run.preview ? 'Preview requires an existing ST card' : 'No matching ST card. Enable CHAR to send it too.');
-          if(!libraries.has(card.avatar)) libraries.set(card.avatar,await stInventory(call,card,run.newCards.has(card.avatar)));
+          if(!libraries.has(card.avatar)) libraries.set(card.avatar,card.previewNew ? {names:new Set(),entries:[]} : await stInventory(call,card,run.newCards.has(card.avatar)));
           const result=await stSyncChat(call,card,ch,persona,libraries.get(card.avatar),run);
           if(result) out.changes.push(result);
           else out.chatsHad++;
@@ -1447,7 +1482,7 @@
   // Three-way question in the open prompt. Resolves 'ok', 'extra' or 'cancel'.
   function stAsk(message,{okText,extraText,cancelText}){
     return new Promise(resolve=>showPrompt(message,{
-      okText, extraText, cancelText, extra:true,
+      okText, extraText, cancelText, extra:!!extraText,
       onOK:()=>resolve('ok'), onExtra:()=>resolve('extra'), onCancel:()=>resolve('cancel')
     }));
   }
@@ -2541,6 +2576,7 @@
     const {nodes, tree, aiName, route, exportedAt, fetched, renderedLeafId, sourceUrl}=ctx;
     const treeComplete=fetched.complete && !tree.detached.length && !tree.missingChildren.size;
     const branchComplete=treeComplete && !b.detachedRoot && !b.truncatedTail;
+    const pathComplete=fetched.complete && !fetched.stoppedEarly && !b.detachedRoot && !b.truncatedTail;
     const firstTime=b.path.map(id=>nodeTime(nodes.get(id))).find(t=>t!==null);
     const header={
       user_name:'unused',
@@ -2562,6 +2598,7 @@
           ...(ctx.chatName ? {chat_name:ctx.chatName} : {}),
           capture:'message_tree',
           complete:branchComplete,
+          path_complete:pathComplete,
           pages_fetched:fetched.pages,
           stopped_early:!!fetched.stoppedEarly,
           branch_id:b.id,
