@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter Plus v3
 // @namespace    co-export-plus
-// @version      3.1.0
+// @version      3.2.0
 // @description  Export selected CrushOn chats, introductions and character cards, preview SillyTavern updates, and link diverging storylines as branches.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -754,9 +754,13 @@
   #coNativeSelection button{background:#47404c;color:white;border-radius:5px;padding:5px 9px}
   #coNativeSelection button:disabled{opacity:.5}
   a.coNativeStatic{position:relative}
-  button.coNativeCheck{position:absolute;top:4px;left:4px;z-index:5;width:22px;height:22px;background:#252525;color:white;border:2px solid white;border-radius:5px;box-shadow:0 1px 4px #000}
+  button.coNativeCheck{position:absolute;top:4px;left:4px;z-index:5;width:30px;height:30px;background:#252525;color:white;border:2px solid white;border-radius:5px;box-shadow:0 1px 4px #000}
   button.coNativeCheck[aria-checked="true"]{background:#883575}
   button.coNativeCheck[aria-checked="true"]::after{content:'✓'}
+  button.coNativeCheck{display:flex;align-items:center;justify-content:center;padding:0;cursor:pointer;font:bold 16px/1 system-ui}
+  button.coNativeCheck.coNativeCover{background:#0004;border:3px solid white;box-shadow:inset 0 0 0 1px #000a,0 1px 4px #000;font-size:28px}
+  button.coNativeCheck.coNativeCover:hover{background:#0003}
+  button.coNativeCheck.coNativeCover[aria-checked="true"]{background:#883575b3;border-color:#ffb3ec}
   #coPrompt .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   #coPrompt button{padding:10px 12px;border-radius:8px;border:1px solid #3a3a3a;background:#1b1b1c;color:#fff;cursor:pointer}
   #coPrompt .accent{border-color:#2e7;background-image:linear-gradient(#1e5,#0a3)}
@@ -1056,7 +1060,11 @@
 
   // ---------- robust UI boot ----------
   function ensureUI(){
-    if(!$('#coBox')){ try{ buildMainUI(); }catch(e){} return; }
+    if(!$('#coBox')){
+      try{ buildMainUI(); }catch(e){}
+      if($('#coBox') && coGetValue(NATIVE_SELECTION_OPEN_KEY,false)) try{ startNativeSelection(); }catch(e){}
+      return;
+    }
     const box=$('#coBox');
     if(getComputedStyle(box).display==='none') box.style.display='';
     applyScale(UI_SCALE);
@@ -1416,7 +1424,7 @@
 
         <h3>Export</h3>
         <p><b>Memories:</b> on a memory's page (crushon.ai/memory/…), <b>↓</b> saves that memory. On your account page, <b>↓</b> saves all your memories (private, public and unlisted) as one .zip, a folder per character. CrushOn keeps at most 100 messages per memory; when it lists more for one (say 544), the rest isn't stored, so the file is marked incomplete and keeps CrushOn's summary of it.</p>
-        <p><b>Export selected chats…</b> adds checkboxes to CrushOn chat links. Select a character for all its storylines, uncheck any exceptions, or select individual chats across characters. Choose Preview ST or Export selected. Account memories are excluded.</p>
+        <p><b>Export selected chats…</b> adds checkboxes to CrushOn chat links. Select a character for all its storylines, uncheck any exceptions, or select individual chats across characters. The checkbox covers each portrait, so clicking the picture selects instead of opening the chat. <b>Select all</b> checks everything shown; <b>Clear all</b> unchecks everything. The selection is remembered between visits, and selection mode reopens after a reload until you press <b>Close</b>. Choose Preview ST or Export selected. Account memories are excluded.</p>
         <p><b>Master export</b> saves every chat in your Recent list into one .zip, a folder per character: every branch of each chat with <b>Include branches</b> on, or each chat's newest branch with it off. Your memories are added in a Memories/ folder beside Chats/ (turn that off with ⚙ → Include memories in Master export, or save only memories with ⚙ → Memories only), and WARNINGS-AND-ERRORS.txt is included when there are export problems. It asks CrushOn for one thing every ~2 s, so a big account takes several minutes. Keep the tab open. You can stop at any time and keep what was collected. Use a computer; phones can run out of memory.</p>
         <p><b>HTML export (this chat)</b> saves the chat on screen as a styled page for offline reading.</p>
 
@@ -2022,7 +2030,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.1.0'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.2.0'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -3130,16 +3138,29 @@
     return `CrushOn Exporter — warnings and errors\nExported ${exportedAt} (v${SCRIPT_VERSION})\n\n`+L.join('\n').trim()+'\n';
   }
 
+  const NATIVE_SELECTION_KEY='nativeSelection', NATIVE_SELECTION_OPEN_KEY='nativeSelectionOpen';
   function startNativeSelection(){
     closeMenus();
     if($('#coNativeSelection') || $('#coGo')?.disabled || noFormatPicked()) return;
-    const whole=new Set(), individual=new Map(), excluded=new Set(), names=new Map();
+    // The last selection is kept between visits, and selection mode
+    // reopens after a reload until Close is pressed.
+    const saved=coGetValue(NATIVE_SELECTION_KEY,null)||{};
+    const list=v=>Array.isArray(v)?v:[];
+    const whole=new Set(list(saved.whole)), excluded=new Set(list(saved.excluded));
+    const individual=new Map(list(saved.individual).filter(e=>Array.isArray(e) && e[1]?.characterId));
+    const names=new Map(list(saved.names).filter(Array.isArray));
+    coSetValue(NATIVE_SELECTION_OPEN_KEY,true);
+    function save(){
+      coSetValue(NATIVE_SELECTION_KEY,{whole:[...whole],individual:[...individual],excluded:[...excluded],names:[...names]});
+    }
     const bar=el('div',{id:'coNativeSelection',role:'region','aria-label':'Export selection'});
     const status=el('span',{'aria-live':'polite'});
+    const all=el('button',{id:'coSelectAll',type:'button',textContent:'Select all',title:'Check every character and storyline shown in CrushOn’s chat list'});
+    const none=el('button',{id:'coClearAll',type:'button',textContent:'Clear all',title:'Uncheck everything, including selections not shown now'});
     const start=el('button',{id:'coExportSelected',type:'button',textContent:'Export selected'});
     const inspect=el('button',{id:'coPreviewSelected',type:'button',textContent:'Preview ST'});
-    const cancel=el('button',{type:'button',textContent:'Cancel'});
-    bar.append(status,start,inspect,cancel);
+    const cancel=el('button',{type:'button',textContent:'Close',title:'Leave selection mode. The selection is kept for next time.'});
+    bar.append(status,all,none,start,inspect,cancel);
     document.body.append(bar);
 
     // The drawer may mount in a portal or replace its contents when a
@@ -3169,6 +3190,48 @@
       button.parentElement?.classList.remove('coNativeStatic');
       button.remove();
     }
+    // Cover the link's portrait, so a click meant for the checkbox does not
+    // open the chat. Links without a visible picture keep a corner box.
+    function fitCheck(button,a){
+      const img=[...a.querySelectorAll('img')].find(i=>i.offsetWidth>=24 && i.offsetHeight>=24);
+      const pic=img && (img.parentElement!==a && img.parentElement.offsetWidth<=img.offsetWidth+8 ? img.parentElement : img);
+      if(img && !img.complete) img.addEventListener('load',schedule,{once:true});
+      if(!pic){
+        if(button.classList.contains('coNativeCover')){ button.classList.remove('coNativeCover'); button.removeAttribute('style'); }
+        return;
+      }
+      const ar=a.getBoundingClientRect(), pr=pic.getBoundingClientRect();
+      const style={left:Math.round(pr.left-ar.left-a.clientLeft)+'px',top:Math.round(pr.top-ar.top-a.clientTop)+'px',
+        width:Math.round(pr.width)+'px',height:Math.round(pr.height)+'px',borderRadius:getComputedStyle(pic).borderRadius||'6px'};
+      button.classList.add('coNativeCover');
+      for(const [k,v] of Object.entries(style)) if(button.style[k]!==v) button.style[k]=v;
+    }
+    function toggle(cid,id,title){
+      const key=cid+'/'+id;
+      if(!id){
+        if(whole.has(cid)) whole.delete(cid);
+        else whole.add(cid);
+        for(const [key,chat] of individual) if(chat.characterId===cid) individual.delete(key);
+        for(const key of excluded) if(key.startsWith(cid+'/')) excluded.delete(key);
+      }else if(whole.has(cid)){
+        if(excluded.has(key)) excluded.delete(key); else excluded.add(key);
+      }else if(individual.has(key)) individual.delete(key);
+      else individual.set(key,{characterId:cid,conversationId:id,chatName:title});
+      save(); schedule();
+    }
+    all.onclick=()=>{
+      const shown=[...document.querySelectorAll('a[href*="/character/"][href*="/chat"]')].map(a=>({a,match:route(a)})).filter(x=>x.match);
+      for(const {match:{cid,id}} of shown) if(!id) whole.add(cid);
+      for(const {a,match:{cid,id}} of shown){
+        if(!id) continue;
+        const key=cid+'/'+id;
+        if(whole.has(cid)) excluded.delete(key);
+        else individual.set(key,{characterId:cid,conversationId:id,chatName:a.innerText.split('\n').map(t=>t.trim()).find(Boolean)||''});
+      }
+      for(const cid of whole) for(const [key,chat] of individual) if(chat.characterId===cid) individual.delete(key);
+      save(); schedule();
+    };
+    none.onclick=()=>{ whole.clear(); individual.clear(); excluded.clear(); save(); schedule(); };
     function draw(){
       frame=0;
       const links=document.querySelectorAll('a[href*="/character/"][href*="/chat"]');
@@ -3181,13 +3244,14 @@
         const {cid,id}=match, key=cid+'/'+id;
         let button=a.querySelector(':scope > .coNativeCheck');
         const title=a.innerText.split('\n').map(t=>t.trim()).find(Boolean)||'';
-        if(!id && title) names.set(cid,title);
+        if(!id && title && names.get(cid)!==title){ names.set(cid,title); save(); }
         if(!button){
           button=el('button',{type:'button',class:'coNativeCheck',role:'checkbox'});
           if(getComputedStyle(a).position==='static') a.classList.add('coNativeStatic');
           a.append(button);
         }
         stale.delete(button);
+        fitCheck(button,a);
         const selected=id ? (whole.has(cid) ? !excluded.has(key) : individual.has(key)) : whole.has(cid);
         button.setAttribute('aria-checked',String(selected));
         const label=id ? 'Select storyline: '+title : 'Select all storylines for '+(names.get(cid)||cid);
@@ -3197,31 +3261,28 @@
           e.preventDefault(); e.stopPropagation();
           const current=route(a);
           if(!current || current.cid!==cid || current.id!==id){ schedule(); return; }
-          if(!id){
-            if(whole.has(cid)) whole.delete(cid);
-            else whole.add(cid);
-            for(const [key,chat] of individual) if(chat.characterId===cid) individual.delete(key);
-            for(const key of excluded) if(key.startsWith(cid+'/')) excluded.delete(key);
-          }else if(whole.has(cid)){
-            if(excluded.has(key)) excluded.delete(key); else excluded.add(key);
-          }else if(individual.has(key)) individual.delete(key);
-          else individual.set(key,{characterId:cid,conversationId:id,chatName:title});
-          schedule();
+          toggle(cid,id,title);
         };
+        // Some lists open the chat on pointerdown; keep that from firing too.
+        button.onpointerdown=button.onmousedown=e=>e.stopPropagation();
       }
       stale.forEach(removeCheck);
       const msg=whole.size || individual.size
         ? [whole.size && (whole.size+' whole character(s)'),individual.size && (individual.size+' individual chat(s)'),excluded.size && (excluded.size+' excluded')].filter(Boolean).join(' · ')
         : found ? 'Check characters or storylines to export.' : 'Open CrushOn’s chat selector to choose chats.';
       if(status.textContent!==msg) status.textContent=msg;
-      inspect.disabled=start.disabled=!whole.size && !individual.size;
+      inspect.disabled=start.disabled=none.disabled=!whole.size && !individual.size;
+      all.disabled=!found;
     }
     let frame=0;
     function schedule(){ if(!frame) frame=requestAnimationFrame(draw); }
     const observer=new MutationObserver(schedule);
     observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['href','hidden','aria-hidden']});
+    window.addEventListener('resize',schedule);
     function close(){
       observer.disconnect(); cancelAnimationFrame(frame);
+      window.removeEventListener('resize',schedule);
+      coSetValue(NATIVE_SELECTION_OPEN_KEY,false);
       document.querySelectorAll('button.coNativeCheck').forEach(removeCheck);
       bar.remove();
     }

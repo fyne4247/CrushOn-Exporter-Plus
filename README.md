@@ -1,4 +1,4 @@
-# CrushOn Exporter Plus v3.1.0
+# CrushOn Exporter Plus v3.2.0
 
 A userscript that backs up [CrushOn.AI](https://crushon.ai/) chats, memories, and character cards for offline reading or import into SillyTavern.
 
@@ -31,7 +31,7 @@ When you select **TXT**, **JSONL**, or **CHAT**, the chat settings apply.
 | **⚙ → Export selected chats…** | Newest branch of each selected chat | Every branch of each selected chat |
 | **⚙ → Master export** | Newest branch of each chat in your Recent list | Every branch of each chat in your Recent list |
 
-To export a batch, open **⚙ → Export selected chats…**. In CrushOn’s chat drawer, check a character for all storylines and uncheck any exceptions. You can also start in a storyline panel and check individual chats. Selections carry across characters. **Cancel** clears the selection.
+To export a batch, open **⚙ → Export selected chats…**. In CrushOn’s chat drawer, check a character for all storylines and uncheck any exceptions. You can also start in a storyline panel and check individual chats. Selections carry across characters. The checkbox covers each portrait, so a click on the picture selects the chat instead of opening it. **Select all** checks every character and storyline shown; **Clear all** unchecks everything. The selection is remembered between visits, and selection mode reopens after a reload until you press **Close**.
 
 Press **Preview ST** to check the selection without writing to SillyTavern, or **Export selected** to run normally. Review the counts and any skipped selections before pressing **Start**. The batch uses your toolbar formats and branch settings. It skips account memories. If a name is unavailable, open the character card in the drawer and try again.
 
