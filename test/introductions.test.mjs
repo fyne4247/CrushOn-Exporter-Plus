@@ -24,7 +24,7 @@ function fixture(chats,{combined=false,histories={},rateLimited=false}={}){
     introMode:'both', introTypes:()=>['html','md'], EXPORT_FORMATS:formats, INCLUDE_BRANCHES:false,
     SCRIPT_VERSION:'test', KEEP_REGENS:false, CARD_KEYS:fields, location:{origin:'https://mock.invalid'},
     sendFormat:()=>false, hasDownloads:()=>true, onlyPngDownload:()=>false, noFormatPicked:()=>false,
-    closeMenus:noop, hidePrompt:noop, setStatus:noop, updatePrompt:noop,
+    closeMenus:noop, hidePrompt:noop, setStatus:noop, updatePrompt:noop, stResultButtons:()=>({}),
     showPrompt:(text,buttons)=>buttons.onOK?.(),
     listNativeSelection:async()=>({ok:true,chats,characters:new Set(chats.map(row=>row.characterId)).size,problems:[]}),
     ts:()=>'now', safeFilePart:value=>value,

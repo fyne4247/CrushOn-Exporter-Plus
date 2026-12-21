@@ -23,6 +23,9 @@ function fixture(initial={},opts={}){
       case '/api/characters/all': return opts.newCard && !imported ? [] : Array(opts.cards??1).fill({name:'AI',avatar:'AI.png'});
       case '/api/characters/import': imported=true; return {file_name:'AI'};
       case '/api/characters/chats':
+        if(opts.legacy && !json.simple) return [...Array.from(files,([file,data])=>({file_name:file+'.jsonl',chat_metadata:data[0].chat_metadata})),
+          ...opts.legacy.map(([file,url])=>({file_name:file+'.jsonl',chat_metadata:{imported_from:'crushon.ai',source_url:url}}))];
+        if(opts.legacy) return [...files.keys(),...opts.legacy.map(([file])=>file)].map(file=>({file_name:file+'.jsonl'}));
         // Like ST: {error:true} when the character has no chats folder, checked before `simple`.
         if(!dir) return {error:true};
         return Array.from(files,([file,data])=>({file_name:file+'.jsonl',chat_metadata:json.simple?undefined:data[0].chat_metadata}));
@@ -36,10 +39,14 @@ function fixture(initial={},opts={}){
       default: throw Error('Unexpected '+path);
     }
   }
-  const {send,excerpts}=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','window','updatePrompt','crypto',
-    'let stSending=false,lastPreviewExcerpts=null;'+sender+'; return {send:stSendEntries,excerpts:()=>lastPreviewExcerpts};')(ST,api,async()=>'User',()=>'bot',()=>'bot',{confirm:()=>opts.approve??true},()=>{},webcrypto);
+  // opts.partial: every card is partial; opts.choice: the answer to the partial-card question.
+  const asks=[];
+  const {send,excerpts,pending}=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','pngCardPartial','stAsk','isContinueText','window','updatePrompt','crypto',
+    'let stSending=false,lastPreviewExcerpts=null,stPending=null;'+sender+'; return {send:stSendEntries,excerpts:()=>lastPreviewExcerpts,pending:()=>stPending};')(
+    ST,api,async()=>'User',()=>'bot',()=>'bot',()=>!!opts.partial,async msg=>{asks.push(msg);return opts.choice??'ok';},t=>t.trim().toLowerCase()==='continue',
+    {confirm:()=>opts.approve??true},()=>{},webcrypto);
   const items=chats=>chats.map(data=>({name:'story.jsonl',data:jsonl(data)}));
-  return {files,writes,excerpts,run:(...chats)=>send(items(chats),opts.preview),
+  return {files,writes,excerpts,pending,asks,ST,send:(list,preview=opts.preview)=>send(list,preview),run:(...chats)=>send(items(chats),opts.preview),
     withCard:(...chats)=>send([{name:'AI.png',data:new Uint8Array([1])},...items(chats)],opts.preview)};
 }
 
@@ -472,6 +479,299 @@ test('shared character-wide memory alone cannot identify a branch point',async()
   assert.deepEqual(f.writes,[]);
 });
 
+test('a preview can be sent afterwards from the same files, once',async()=>{
+  const f=fixture({Old:chat('AB')},{preview:true});
+  const preview=await f.run(chat('ABCD'));
+  assert.deepEqual(f.writes,[]);
+  assert.equal(preview.out.pending,true);
+  assert.match(preview.text,/Send these to ST now/);
+  const saved=f.pending();
+  assert.ok(saved);
+  const sent=await f.send(saved.items,false);
+  assert.deepEqual(sent.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  assert.equal(f.files.get('Old').at(-1).mes,'D');
+  assert.equal(f.pending(),null);
+  assert.equal(sent.out.pending,undefined);
+});
+test('a preview that loses the ST connection keeps nothing to send',async()=>{
+  const f=fixture({Old:chat('AB')},{preview:true,intercept:p=>{ if(p.endsWith('/chats')) f.ST.connected=false; }});
+  const preview=await f.run(chat('ABC'));
+  assert.equal(f.pending(),null);
+  assert.equal(preview.out.pending,undefined);
+  assert.doesNotMatch(preview.text,/Send these to ST now/);
+});
+test('a new preview or send replaces the waiting preview',async()=>{
+  const opts={preview:true}, f=fixture({Old:chat('AB')},opts);
+  await f.run(chat('ABC'));
+  const first=f.pending();
+  await f.run(chat('ABCD'));
+  assert.notEqual(f.pending(),first);
+  opts.preview=false;
+  await f.run(chat('ABCD'));
+  assert.equal(f.pending(),null);
+});
+test('preview lists partial cards without asking',async()=>{
+  const f=fixture({},{newCard:true,partial:true,preview:true});
+  const result=await f.withCard(chat('AB'));
+  assert.deepEqual(f.asks,[]);
+  assert.match(result.text,/1 partial card .*would be added: AI\. The real send asks/);
+  assert.equal(result.out.cards,1);
+});
+test('partial card: send anyway imports it',async()=>{
+  const f=fixture({},{newCard:true,partial:true,choice:'ok'});
+  const result=await f.withCard(chat('AB'));
+  assert.equal(f.asks.length,1);
+  assert.match(f.asks[0],/creator hid the definition[\s\S]*• AI/);
+  assert.equal(result.out.cards,1);
+  assert.deepEqual(result.out.failed,[]);
+  assert.equal(f.files.size,1);
+});
+test('partial card: skip leaves the card and reports its chats',async()=>{
+  const f=fixture({},{newCard:true,partial:true,choice:'extra'});
+  const result=await f.withCard(chat('AB'));
+  assert.equal(result.out.cards,0);
+  assert.match(result.text,/AI\.png \(partial card, skipped\)/);
+  assert.match(result.text,/No matching ST card/);
+  assert.deepEqual(f.writes,[]);
+});
+test('partial card: cancel changes nothing and keeps the preview waiting',async()=>{
+  const opts={newCard:true,partial:true,preview:true,choice:'cancel'}, f=fixture({},opts);
+  await f.withCard(chat('AB'));
+  const saved=f.pending();
+  const result=await f.send(saved.items,false);
+  assert.equal(result.out.cancelled,true);
+  assert.match(result.text,/^Send cancelled\. Nothing was changed in ST\./);
+  assert.deepEqual(f.writes,[]);
+  assert.equal(result.out.cards,0);
+  assert.equal(f.pending(),saved);
+});
+test('partial card already in ST is not asked about',async()=>{
+  const f=fixture({},{partial:true,choice:'cancel'});
+  const result=await f.withCard(chat('AB'));
+  assert.deepEqual(f.asks,[]);
+  assert.equal(result.out.cardsHad,1);
+});
+test('partial marker survives the PNG round trip',()=>{
+  const start=js.indexOf('  function cardCrushonId'), end=js.indexOf('  function embedCharaChunk');
+  const {partial,id}=new Function('PNG_SIG',js.slice(start,end)+'; return {partial:pngCardPartial,id:pngCardCrushonId};')([137,80,78,71,13,10,26,10]);
+  const png=card=>{
+    const text=new TextEncoder().encode('chara\0'+Buffer.from(JSON.stringify(card)).toString('base64'));
+    const out=new Uint8Array(8+12+text.length);
+    out.set([137,80,78,71,13,10,26,10]);
+    new DataView(out.buffer).setUint32(8,text.length);
+    out.set([0x74,0x45,0x58,0x74],12);
+    out.set(text,16);
+    return out;
+  };
+  const crushon={id:'0f0f0f0f-1111-2222-3333-444444444444'};
+  assert.equal(partial(png({data:{extensions:{crushon:{...crushon,definition_hidden:true}}}})),true);
+  assert.equal(partial(png({data:{extensions:{crushon}}})),false);
+  assert.equal(id(png({data:{extensions:{crushon}}})),crushon.id);
+  assert.equal(partial(new Uint8Array([1])),false);
+  assert.ok(js.includes('data.extensions.crushon.definition_hidden = true;'));
+});
+test('blank lines around a message and CRLF are not edits',async()=>{
+  const incoming=chat('ABC');
+  incoming[1].mes='\n\nA';
+  incoming[2].mes='B\r\n';
+  const f=fixture({Old:chat('AB')});
+  const result=await f.run(incoming);
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  assert.equal(f.files.get('Old')[1].mes,'A');
+  assert.equal(f.files.get('Old').at(-1).mes,'C');
+});
+test('a line break inside a message is still a difference',async()=>{
+  const incoming=chat('ABC');
+  incoming[1].mes='A\nA';
+  const old=chat('AB'); old[1].mes='AA';
+  const f=fixture({Old:old},{preview:true});
+  assert.match((await f.run(incoming)).text,/different message text/);
+});
+const withContinue=(text,skip)=>{
+  const data=chat(text,{skip_continue:skip});
+  data.forEach(r=>{ if(r.mes==='K'){ r.mes='continue'; r.is_user=true; } });
+  return data;
+};
+test('mixed Skip "continue" settings are fine when the chat has no "continue" messages',async()=>{
+  const f=fixture({Old:chat('AB',{skip_continue:false})});
+  const result=await f.run(chat('ABC',{skip_continue:true}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+});
+test('mixed Skip "continue" settings name the setting when "continue" messages exist',async()=>{
+  const f=fixture({Old:withContinue('AKB',false)});
+  const result=await f.run(chat('ABC',{skip_continue:true}));
+  assert.equal(result.out.failed.length,1);
+  assert.match(result.text,/Skip "continue" messages OFF; this export has it ON[\s\S]*to OFF and retry/);
+  assert.deepEqual(f.writes,[]);
+});
+test('a branch whose own path is whole syncs even when the tree has a gap',async()=>{
+  const f=fixture({Old:chat('AB',{complete:false,path_complete:true})});
+  const result=await f.run(chat('ABC',{complete:false,path_complete:true}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  const orphan=await f.run(chat('Z',{chat_id:'other',complete:false,path_complete:false,incomplete_ancestry:true}));
+  assert.match(orphan.text,/did not return the start of this chat/);
+});
+test('tied ST chats that each continued past CrushOn branch from the first',async()=>{
+  const f=fixture({One:chat('ABX',{leaf_message_id:'B'}),Two:chat('ABX',{leaf_message_id:'B'})});
+  const result=await f.run(chat('AB'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Branched (One|Two) after message 2/);
+});
+test('tied ST chats that differ in CrushOn messages are still ambiguous',async()=>{
+  const a=chat('ABC'), b=chat('ABD');
+  const f=fixture({One:a,Two:b});
+  assert.match((await f.run(chat('ABE'))).text,/Multiple equally close chats/);
+});
+const ownUrl='https://crushon.ai/character/bot/chat/0f0f0f0f-1111-2222-3333-444444444444';
+test('an older export of a different chat no longer blocks the character',async()=>{
+  const f=fixture({},{legacy:[['Legacy',ownUrl.replace('0f0f0f0f','1e1e1e1e')]]});
+  const result=await f.run(chat('AB',{chat_id:'0f0f0f0f-1111-2222-3333-444444444444'}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.asks,[]);
+  assert.match(result.text,/Created/);
+});
+for(const [label,url] of [['the same chat',ownUrl],['an unknown chat','https://crushon.ai/character/bot/chat?from=x']]){
+  test('an older export of '+label+' asks once before creating copies',async()=>{
+    const f=fixture({},{legacy:[['Legacy',url]],choice:'cancel'});
+    const id='0f0f0f0f-1111-2222-3333-444444444444';
+    const result=await f.run(chat('AB',{chat_id:id}),chat('CD',{chat_id:id,branch_id:'b2',branch_number:2}));
+    assert.equal(f.asks.length,1);
+    assert.match(f.asks[0],/older exports without message IDs[\s\S]*Legacy/);
+    assert.equal(result.out.failed.length,2);
+    assert.match(result.text,/Not created: .*Legacy/);
+    assert.deepEqual(f.writes,[]);
+    const yes=fixture({},{legacy:[['Legacy',url]],choice:'ok'});
+    assert.match((await yes.run(chat('AB',{chat_id:id}))).text,/Created/);
+    const preview=fixture({},{legacy:[['Legacy',url]],preview:true});
+    const shown=await preview.run(chat('AB',{chat_id:id}));
+    assert.deepEqual(preview.asks,[]);
+    assert.match(shown.text,/Created[\s\S]*may already be in ST as an older export/);
+  });
+}
+test('preview shows chats for a card it would add as created',async()=>{
+  const f=fixture({},{newCard:true,preview:true});
+  const result=await f.withCard(chat('AB'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Created AI - /);
+  assert.deepEqual(f.writes,[]);
+});
 test('userscript and manual install copy match',()=>{
   assert.equal(js,readFileSync(new URL('../CrushOn-Exporter-Plus.user.md',import.meta.url),'utf8'));
+});
+
+// Messages that record their CrushOn parents, as real exports do. Capped
+// captures start at a message whose parent CrushOn did not return.
+function linked(text,opts={},parent=null){
+  const data=chat(text,opts);
+  data.slice(1).forEach((r,i)=>{ r.extra.crushon.parent_message_id=i ? text[i-1] : parent; });
+  return data;
+}
+const capped={complete:false,path_complete:false,stopped_early:true,incomplete_ancestry:true,truncated_tail:false};
+test('ST copies saved before path_complete existed match when their own path is whole',async()=>{
+  const f=fixture({Old:chat('AB',{complete:false,incomplete_ancestry:false,stopped_early:false,truncated_tail:false})});
+  const result=await f.run(chat('ABC',{complete:false,path_complete:true}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  const g=fixture({Old:chat('AB',{complete:false,incomplete_ancestry:false,stopped_early:true})});
+  assert.match((await g.run(chat('ABC',{complete:false,path_complete:true}))).text,/Different capture settings or incomplete history/);
+});
+test('a capped capture continues an ST copy that holds its start',async()=>{
+  const f=fixture({Old:linked('ABCD',{complete:false,path_complete:true})});
+  const result=await f.run(linked('CDEF',capped,'B'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/first 2 messages come from ST's Old/);
+  assert.match(result.text,/Appended 2 messages to Old/);
+  assert.deepEqual(f.files.get('Old').slice(1).map(r=>r.mes).join(''),'ABCDEF');
+  assert.equal((await f.run(linked('CDEF',capped,'B'))).out.chatsHad,1);
+});
+test('a capped capture that left ST behind branches with the ST start',async()=>{
+  const old=linked('ABCY',{complete:false,path_complete:true});
+  old[3].extra.branches=['Kept'];
+  const f=fixture({Old:old});
+  const result=await f.run(linked('DE',capped,'C'));
+  assert.deepEqual(result.out.failed,[]);
+  const child=f.files.get(f.writes[0]);
+  assert.equal(child.slice(1).map(r=>r.mes).join(''),'ABCDE');
+  assert.equal(child[3].extra.branches,undefined);
+  assert.equal(child[0].chat_metadata.crushon.history_from_st.file,'Old');
+  // Saved with the ST start, the branch is whole for later syncs.
+  assert.deepEqual((await f.run(linked('DEF',capped,'C'))).out.failed,[]);
+  assert.equal(f.files.get(f.writes[0]).at(-1).mes,'F');
+});
+test('a capped capture with no ST copy holding its start is not sent',async()=>{
+  const f=fixture({Old:linked('AB',{complete:false,path_complete:true})});
+  const result=await f.run(linked('DE',capped,'C'));
+  assert.match(result.text,/did not return the start of this chat/);
+  assert.deepEqual(f.writes,[]);
+  const preview=fixture({Old:linked('ABCD',{complete:false,path_complete:true})},{preview:true});
+  const shown=await preview.run(linked('CDEF',capped,'B'));
+  assert.match(shown.text,/first 2 messages come from ST's Old/);
+  assert.deepEqual(preview.writes,[]);
+});
+test('an incomplete older ST copy is left alone when a whole copy can be matched',async()=>{
+  const f=fixture({Whole:linked('AB',{complete:false,path_complete:true}),Cut:linked('BY',capped,'A')});
+  const result=await f.run(linked('ABC',{complete:false,path_complete:true}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Left Cut alone/);
+  assert.deepEqual(f.writes,['Whole']);
+  const only=fixture({Cut:linked('BY',capped,'A')});
+  assert.match((await only.run(linked('ABC',{complete:false,path_complete:true}))).text,/incomplete history in Cut/);
+  assert.deepEqual(only.writes,[]);
+});
+test('an orphan already in ST as the same orphan is unchanged',async()=>{
+  const f=fixture({Orphan:linked('Z',capped,'gone')});
+  const result=await f.run(linked('Z',capped,'gone'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.equal(result.out.chatsHad,1);
+});
+test('ST showing another swipe of the same message is not a difference',async()=>{
+  const old=chat('AB');
+  old[2]={...old[2],mes:'B2',swipes:['B','B2'],swipe_id:1};
+  const f=fixture({Old:old});
+  assert.equal((await f.run(chat('AB'))).out.chatsHad,1);
+  assert.deepEqual((await f.run(chat('ABC'))).out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  assert.equal(f.files.get('Old')[2].mes,'B2');
+  const g=fixture({Old:chat('AB').map((r,i)=>i===2?{...r,mes:'B2',swipes:['B2','B3']}:r)});
+  assert.match((await g.run(chat('AB'))).text,/Branched Old/);
+});
+test('a card can take the chats of other CrushOn characters through merged_ids',async()=>{
+  const card={name:'AI',avatar:'AI.png',data:{extensions:{crushon:{id:'bot',merged_ids:['Other-ID']}}}};
+  const f=fixture({},{intercept:p=>p==='/api/characters/all'?[card]:undefined});
+  const result=await f.run(chat('AB',{character_id:'other-id',chat_id:'second'}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Created/);
+  const plain=fixture({});
+  assert.match((await plain.run(chat('AB',{character_id:'other-id',chat_id:'second'}))).text,/No matching ST card/);
+});
+test('history a new chat was started from takes its dates from the ST chat that holds it and links to it',async()=>{
+  const original=chat('ABC');
+  original.slice(1).forEach((row,i)=>{row.send_date='2026-01-01T00:00:0'+i+'Z';});
+  const incoming=chat('ABYZ',{chat_id:'second'});
+  incoming.slice(1).forEach((row,i)=>{
+    if(i<2){row.send_date='';row.extra.crushon.memory=true;}
+    else row.send_date='2026-02-01T00:00:0'+i+'Z';
+  });
+  const f=fixture({Original:original});
+  assert.deepEqual((await f.run(incoming)).out.failed,[]);
+  const child=f.writes.find(file=>file!=='Original'), data=f.files.get(child);
+  assert.deepEqual(data.slice(1).map(r=>r.send_date),['2026-01-01T00:00:00Z','2026-01-01T00:00:01Z','2026-02-01T00:00:02Z','2026-02-01T00:00:03Z']);
+  assert.equal(data[1].extra.crushon.time_source,'st_copy');
+  assert.equal(data[0].chat_metadata.main_chat,'Original');
+  assert.deepEqual(f.writes,[child]);
+});
+test('history that differs from every ST chat keeps blank dates and no link',async()=>{
+  const original=chat('ABC');
+  original.slice(1).forEach(row=>{row.send_date='2026-01-01T00:00:00Z';});
+  const incoming=chat('AQYZ',{chat_id:'second'});
+  incoming.slice(1,3).forEach(row=>{row.send_date='';row.extra.crushon.memory=true;});
+  const f=fixture({Original:original});
+  assert.deepEqual((await f.run(incoming)).out.failed,[]);
+  const data=f.files.get(f.writes[0]);
+  assert.equal(data[1].send_date,'');
+  assert.equal(data[0].chat_metadata.main_chat,undefined);
 });

@@ -133,3 +133,58 @@ test('native links survive drawer replacement and produce a scoped ZIP and ST pr
     assert.equal(dom.match(/<pre id="result">([^<]*)/)?.[1],'passed');
   }finally{rmSync(dir,{recursive:true,force:true});}
 });
+
+test('selection covers portraits, selects and clears all, and is remembered',{skip:!chrome},()=>{
+  const dir=mkdtempSync(join(tmpdir(),'co-picker-'));
+  try{
+    const mock=`Object.assign(EXPORT_FORMATS,{chat:true,char:false,png:false,jsonl:true,txt:true});`;
+    const script=source.replace(/\}\)\(\);\s*$/,()=>mock+'})();');
+    writeFileSync(join(dir,'fixture.js'),script);
+    const pic='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"/>');
+    writeFileSync(join(dir,'index.html'),`<!doctype html><meta charset="utf-8"><body>
+      <pre id="result">started</pre>
+      <aside>
+        <a href="/character/one/chat" style="display:flex;padding:6px"><img src="${pic}" width="48" height="48" style="border-radius:50%"><span>Alice</span></a>
+        <a href="/character/two/chat/s1" style="display:block">Story</a>
+      </aside>
+      <script>
+      window.onerror=msg=>document.querySelector('#result').textContent=msg;
+      window.fetch=()=>{throw Error('Unexpected network request')};
+      window.requestAnimationFrame=f=>setTimeout(f,5);
+      window.cancelAnimationFrame=clearTimeout;
+      </script>
+      <script src="fixture.js"></script>
+      <script>
+      (async()=>{
+        const $=s=>document.querySelector(s), wait=ms=>new Promise(r=>setTimeout(r,ms));
+        const check=(ok,label)=>{if(!ok)throw Error(label)};
+        const pick=()=>[...document.querySelectorAll('#coMenuExport button')].find(b=>b.textContent==='Export selected chats…').click();
+        const boxes=()=>[...document.querySelectorAll('.coNativeCheck')];
+        const stored=k=>JSON.parse(localStorage.getItem('co-exporter-v2:'+k));
+        pick();
+        await wait(30);
+        const [cover,corner]=boxes();
+        check(cover.classList.contains('coNativeCover') && cover.offsetWidth===48 && cover.offsetHeight===48,'portrait cover '+cover.offsetWidth);
+        check(!corner.classList.contains('coNativeCover'),'no picture keeps a corner box');
+        check(stored('nativeSelectionOpen')===true,'open flag');
+        $('#coSelectAll').click();
+        await wait(30);
+        check(boxes().every(b=>b.getAttribute('aria-checked')==='true'),'select all');
+        check(stored('nativeSelection').whole.includes('one') && stored('nativeSelection').individual[0][0]==='two/s1','saved');
+        $('#coClearAll').click();
+        await wait(30);
+        check(boxes().every(b=>b.getAttribute('aria-checked')==='false') && stored('nativeSelection').whole.length===0,'clear all');
+        cover.click();
+        await wait(30);
+        $('#coNativeSelection button:last-child').click();
+        check(!$('.coNativeCheck') && stored('nativeSelectionOpen')===false,'close');
+        pick();
+        await wait(30);
+        check(boxes()[0].getAttribute('aria-checked')==='true' && boxes()[1].getAttribute('aria-checked')==='false','remembered');
+        $('#result').textContent='passed';
+      })().catch(e=>document.querySelector('#result').textContent=String(e));
+      </script>`);
+    const dom=execFileSync(chrome,['--headless','--disable-background-networking','--no-first-run','--user-data-dir='+join(dir,'profile'),'--virtual-time-budget=2400','--dump-dom','file://'+join(dir,'index.html')],{encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe']});
+    assert.equal(dom.match(/<pre id="result">([^<]*)/)?.[1],'passed');
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
