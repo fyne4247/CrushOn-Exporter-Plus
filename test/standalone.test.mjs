@@ -613,7 +613,7 @@ test('a branch whose own path is whole syncs even when the tree has a gap',async
   assert.deepEqual(result.out.failed,[]);
   assert.deepEqual(f.writes,['Old']);
   const orphan=await f.run(chat('Z',{chat_id:'other',complete:false,path_complete:false,incomplete_ancestry:true}));
-  assert.match(orphan.text,/Need a complete CrushOn message tree/);
+  assert.match(orphan.text,/did not return the start of this chat/);
 });
 test('tied ST chats that each continued past CrushOn branch from the first',async()=>{
   const f=fixture({One:chat('ABX',{leaf_message_id:'B'}),Two:chat('ABX',{leaf_message_id:'B'})});
@@ -661,4 +661,90 @@ test('preview shows chats for a card it would add as created',async()=>{
 });
 test('userscript and manual install copy match',()=>{
   assert.equal(js,readFileSync(new URL('../CrushOn-Exporter-Plus.user.md',import.meta.url),'utf8'));
+});
+
+// Messages that record their CrushOn parents, as real exports do. Capped
+// captures start at a message whose parent CrushOn did not return.
+function linked(text,opts={},parent=null){
+  const data=chat(text,opts);
+  data.slice(1).forEach((r,i)=>{ r.extra.crushon.parent_message_id=i ? text[i-1] : parent; });
+  return data;
+}
+const capped={complete:false,path_complete:false,stopped_early:true,incomplete_ancestry:true,truncated_tail:false};
+test('ST copies saved before path_complete existed match when their own path is whole',async()=>{
+  const f=fixture({Old:chat('AB',{complete:false,incomplete_ancestry:false,stopped_early:false,truncated_tail:false})});
+  const result=await f.run(chat('ABC',{complete:false,path_complete:true}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  const g=fixture({Old:chat('AB',{complete:false,incomplete_ancestry:false,stopped_early:true})});
+  assert.match((await g.run(chat('ABC',{complete:false,path_complete:true}))).text,/Different capture settings or incomplete history/);
+});
+test('a capped capture continues an ST copy that holds its start',async()=>{
+  const f=fixture({Old:linked('ABCD',{complete:false,path_complete:true})});
+  const result=await f.run(linked('CDEF',capped,'B'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/first 2 messages come from ST's Old/);
+  assert.match(result.text,/Appended 2 messages to Old/);
+  assert.deepEqual(f.files.get('Old').slice(1).map(r=>r.mes).join(''),'ABCDEF');
+  assert.equal((await f.run(linked('CDEF',capped,'B'))).out.chatsHad,1);
+});
+test('a capped capture that left ST behind branches with the ST start',async()=>{
+  const old=linked('ABCY',{complete:false,path_complete:true});
+  old[3].extra.branches=['Kept'];
+  const f=fixture({Old:old});
+  const result=await f.run(linked('DE',capped,'C'));
+  assert.deepEqual(result.out.failed,[]);
+  const child=f.files.get(f.writes[0]);
+  assert.equal(child.slice(1).map(r=>r.mes).join(''),'ABCDE');
+  assert.equal(child[3].extra.branches,undefined);
+  assert.equal(child[0].chat_metadata.crushon.history_from_st.file,'Old');
+  // Saved with the ST start, the branch is whole for later syncs.
+  assert.deepEqual((await f.run(linked('DEF',capped,'C'))).out.failed,[]);
+  assert.equal(f.files.get(f.writes[0]).at(-1).mes,'F');
+});
+test('a capped capture with no ST copy holding its start is not sent',async()=>{
+  const f=fixture({Old:linked('AB',{complete:false,path_complete:true})});
+  const result=await f.run(linked('DE',capped,'C'));
+  assert.match(result.text,/did not return the start of this chat/);
+  assert.deepEqual(f.writes,[]);
+  const preview=fixture({Old:linked('ABCD',{complete:false,path_complete:true})},{preview:true});
+  const shown=await preview.run(linked('CDEF',capped,'B'));
+  assert.match(shown.text,/first 2 messages come from ST's Old/);
+  assert.deepEqual(preview.writes,[]);
+});
+test('an incomplete older ST copy is left alone when a whole copy can be matched',async()=>{
+  const f=fixture({Whole:linked('AB',{complete:false,path_complete:true}),Cut:linked('BY',capped,'A')});
+  const result=await f.run(linked('ABC',{complete:false,path_complete:true}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Left Cut alone/);
+  assert.deepEqual(f.writes,['Whole']);
+  const only=fixture({Cut:linked('BY',capped,'A')});
+  assert.match((await only.run(linked('ABC',{complete:false,path_complete:true}))).text,/incomplete history in Cut/);
+  assert.deepEqual(only.writes,[]);
+});
+test('an orphan already in ST as the same orphan is unchanged',async()=>{
+  const f=fixture({Orphan:linked('Z',capped,'gone')});
+  const result=await f.run(linked('Z',capped,'gone'));
+  assert.deepEqual(result.out.failed,[]);
+  assert.equal(result.out.chatsHad,1);
+});
+test('ST showing another swipe of the same message is not a difference',async()=>{
+  const old=chat('AB');
+  old[2]={...old[2],mes:'B2',swipes:['B','B2'],swipe_id:1};
+  const f=fixture({Old:old});
+  assert.equal((await f.run(chat('AB'))).out.chatsHad,1);
+  assert.deepEqual((await f.run(chat('ABC'))).out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  assert.equal(f.files.get('Old')[2].mes,'B2');
+  const g=fixture({Old:chat('AB').map((r,i)=>i===2?{...r,mes:'B2',swipes:['B2','B3']}:r)});
+  assert.match((await g.run(chat('AB'))).text,/Branched Old/);
+});
+test('a card can take the chats of other CrushOn characters through merged_ids',async()=>{
+  const card={name:'AI',avatar:'AI.png',data:{extensions:{crushon:{id:'bot',merged_ids:['Other-ID']}}}};
+  const f=fixture({},{intercept:p=>p==='/api/characters/all'?[card]:undefined});
+  const result=await f.run(chat('AB',{character_id:'other-id',chat_id:'second'}));
+  assert.deepEqual(result.out.failed,[]);
+  assert.match(result.text,/Created/);
+  const plain=fixture({});
+  assert.match((await plain.run(chat('AB',{character_id:'other-id',chat_id:'second'}))).text,/No matching ST card/);
 });

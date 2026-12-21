@@ -214,8 +214,10 @@
     if(!Array.isArray(list)) throw new Error('Unexpected SillyTavern character list');
     const byId = new Map();
     for(const c of list){
-      const id = cardCrushonId(c);
-      if(id) byId.set(id, byId.has(id) ? null : {avatar: c.avatar, name: c.name});
+      // merged_ids: other CrushOn characters whose chats belong on this card.
+      const merged = (c?.data?.extensions?.crushon || c?.extensions?.crushon)?.merged_ids;
+      const ids = new Set([cardCrushonId(c), ...(Array.isArray(merged) ? merged.map(x=>String(x).toLowerCase()) : [])]);
+      for(const id of ids) if(id) byId.set(id, byId.has(id) ? null : {avatar: c.avatar, name: c.name});
     }
     return byId;
   }
@@ -261,6 +263,8 @@
     if(!!a.is_system!==!!b.is_system && (!savedRole || !sourceRole))
       return 'different is_system flags; cannot verify original role';
     if(a.mes===b.mes || stLoose(a.mes)===stLoose(b.mes)) return '';
+    // ST shows another swipe, and CrushOn's text is one of its swipes.
+    if(Array.isArray(a.swipes) && a.swipes.some(t=>stLoose(t)===stLoose(b.mes))) return '';
     if(typeof raw==='string' && stMatchesPersona(stLoose(a.mes),stLoose(raw),previousUser,character)) return '';
     return 'different message text';
   }
@@ -294,13 +298,52 @@
   // path_complete: this branch's own root-to-leaf path is whole, even if
   // CrushOn left out messages elsewhere in the tree.
   const stComplete = cm => cm?.complete===true || cm?.path_complete===true;
+  // A path that reaches CrushOn's own first message is whole, even when
+  // CrushOn left out messages elsewhere. Exports before v3.1.0 have no
+  // path_complete but record that per branch. history_from_st: the start
+  // came from an ST copy (see stJoinStart).
+  const stWhole = cm => cm?.capture==='message_tree' && !cm.truncated_tail && (
+    !!cm.history_from_st || (stComplete(cm) && !cm.stopped_early && !cm.incomplete_ancestry) ||
+    (cm.incomplete_ancestry===false && !cm.stopped_early));
+  // CrushOn can return only the newest messages of a long chat (the plan's
+  // history limit). When an ST copy of this chat holds the message the capture
+  // starts after, take the older part from that copy. Uses nothing that was
+  // not already exported. Returns null when no ST copy holds it.
+  function stJoinStart(rows, sourceRows, candidates){
+    const first=rows.findIndex(r=>stId(r));
+    const parent=rows[first]?.extra?.crushon?.parent_message_id;
+    if(first<0 || !parent) return null;
+    for(const target of candidates){
+      const old=target.data, prev=stSource(old);
+      if(!stWhole(prev)) continue;
+      const at=old.findIndex((r,i)=>i>0 && stId(r)===parent);
+      if(at<0) continue;
+      const start=stStart(old), prefix=old.slice(start,at+1);
+      if(prefix.some(r=>!stId(r) || r.extra?.crushon?.memory)) continue;
+      // Keep the capture's own leading rows (card greeting, memories) first.
+      const lead=rows.slice(0,first), rest=rows.slice(first);
+      if(lead.some(r=>stId(r) && prefix.some(p=>stId(p)===stId(r)))) continue;
+      const copy=r=>{ const {branches,...extra}=r.extra||{}; return {...r,extra}; };
+      return {file:target.file, count:prefix.length, parent,
+        rows:[...lead,...prefix.map(copy),...rest],
+        source:[...sourceRows.slice(0,first),...prefix.map(copy),...sourceRows.slice(first)]};
+    }
+    return null;
+  }
   const stHasContinue = data => data.slice(1).some(r=>r.is_user && stId(r) && isContinueText(r.mes));
 
   function stPlan(data, candidates, sourceRows,run){
     const cm=stSource(data);
-    if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || !stComplete(cm) ||
-       cm.stopped_early || cm.incomplete_ancestry || cm.truncated_tail)
-      throw new Error('Need a complete CrushOn message tree. Save a local JSONL for partial captures.');
+    const start=stStart(data), startId=stId(data[start]);
+    // Two copies that start at the same message can be compared even when
+    // CrushOn did not return what came before it.
+    const sameStart=c=>!!startId && !!cm?.incomplete_ancestry && !!stSource(c.data)?.incomplete_ancestry &&
+      stId(c.data[stStart(c.data)])===startId && !stSource(c.data).truncated_tail;
+    const detachedOk=cm?.incomplete_ancestry && !cm.truncated_tail && candidates.some(sameStart);
+    if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || (!stWhole(cm) && !detachedOk))
+      throw new Error(cm?.incomplete_ancestry && !cm.truncated_tail
+        ? 'CrushOn did not return the start of this chat (a history limit or a deleted message), and no ST copy holds the message it continues from.'
+        : 'Need a complete CrushOn message tree. Save a local JSONL for partial captures.');
     const ids=new Set();
     for(let i=1;i<data.length;i++){
       const row=data[i], id=stId(row);
@@ -312,11 +355,25 @@
     }
     if(!ids.size) throw new Error('No identified messages');
     if(!candidates.length) return {action:'create'};
-    const start=stStart(data);
+    for(const c of candidates){
+      const prev=stSource(c.data);
+      if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id)
+        throw new Error('Different capture settings or incomplete history in '+c.file);
+    }
+    // An incomplete older copy (one that starts partway through the chat) can't
+    // be lined up with this one. Leave it alone when a whole copy is there to
+    // match against; with none, stop rather than make a duplicate.
+    const usable=candidates.filter(c=>stWhole(cm) && stWhole(stSource(c.data)) || sameStart(c));
+    const skipped=candidates.filter(c=>!usable.includes(c));
+    if(!usable.length) throw new Error('Different capture settings or incomplete history in '+skipped[0].file);
+    run.noted ??= new Set();
+    for(const c of skipped) if(!stWhole(stSource(c.data)) && !run.noted.has(c.file)){
+      run.noted.add(c.file);
+      run.warnings.push(`Left ${c.file} alone: an incomplete older copy of a chat in this export (it starts partway through), so it can't be compared or updated.`);
+    }
+    candidates=usable;
     const ranked=candidates.map(target=>{
       const old=target.data, prev=stSource(old);
-      if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id || !stComplete(prev))
-        throw new Error('Different capture settings or incomplete history in '+target.file);
       // Mixed Skip "continue" settings only matter when the side that kept
       // "continue" messages actually has some.
       if(prev.skip_continue!=null && !!prev.skip_continue!==!!cm.skip_continue && stHasContinue(prev.skip_continue ? data : old))
@@ -363,7 +420,14 @@
     // Several ST chats that each hold all of CrushOn's chat and then continue
     // in ST only: the new branch is the same whichever one it links from.
     const allCovered=choices.every(m=>m.incoming===data.length-1 && !m.target.data.slice(m.index+1).some(stId));
-    if(choices.length!==1 && !allCovered) throw new Error('Multiple equally close chats. No changes made.');
+    if(choices.length!==1 && !allCovered){
+      // A copy that matches all the way except for a message changed in ST is
+      // usually the real match.
+      const edited=ranked.find(m=>m.reason==='different message text' && m.shared>=ranked[0].shared-1);
+      throw new Error('Multiple equally close chats. No changes made.'+(edited
+        ? ` ${edited.target.file} matches up to row ${edited.shared+1}, where its text differs from CrushOn (edited in ST?). Debug → Inspect text differences shows it.`
+        : ''));
+    }
     const old=target.data, prev=stSource(old);
     if(index===old.length-1){
       const last=prev.sync_last_id || prev.leaf_message_id;
@@ -432,7 +496,7 @@
   }
 
   async function stSyncChat(call,card,ch,persona,library,run){
-    const {cm}=ch;
+    let {cm}=ch;
     const candidates=[], legacy=[];
     for(const item of library.entries){
       if(!item.cm?.chat_id){
@@ -460,14 +524,24 @@
       }
     }
     const header={...ch.header,user_name:persona,character_name:card.name};
-    const rows=ch.rows.map(r=>{
+    let rows=ch.rows.map(r=>{
       const expand=s=>stExpandMacros(s,persona,card.name);
       const row={...r,name:r.is_user?persona:card.name,mes:expand(r.mes)};
       if(Array.isArray(r.swipes)) row.swipes=r.swipes.map(expand);
       return row;
     });
+    let sourceRows=ch.rows;
+    if(cm.incomplete_ancestry && !cm.truncated_tail && !cm.history_from_st){
+      const joined=stJoinStart(rows,ch.rows,candidates);
+      if(joined){
+        rows=joined.rows; sourceRows=joined.source;
+        cm={...cm,history_from_st:{file:joined.file,messages:joined.count,parent_message_id:joined.parent}};
+        header.chat_metadata={...header.chat_metadata,crushon:cm};
+        run.warnings.push(`${ch.name.replace(/^.*\//,'')}: CrushOn returned only the newer part of this chat, so its first ${joined.count} messages come from ST's ${joined.file}.`);
+      }
+    }
     const data=[header,...rows];
-    const {target,index,incoming,action}=stPlan(data,candidates,ch.rows,run);
+    const {target,index,incoming,action}=stPlan(data,candidates,sourceRows,run);
     if(run.preview && target){
       const comparison=run.comparisons.at(-1);
       comparison.lines[comparison.files.indexOf(target.file)]+=' (selected)';
