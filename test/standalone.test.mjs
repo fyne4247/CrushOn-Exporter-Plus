@@ -36,10 +36,14 @@ function fixture(initial={},opts={}){
       default: throw Error('Unexpected '+path);
     }
   }
-  const {send,excerpts}=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','window','updatePrompt','crypto',
-    'let stSending=false,lastPreviewExcerpts=null;'+sender+'; return {send:stSendEntries,excerpts:()=>lastPreviewExcerpts};')(ST,api,async()=>'User',()=>'bot',()=>'bot',{confirm:()=>opts.approve??true},()=>{},webcrypto);
+  // opts.partial: every card is partial; opts.choice: the answer to the partial-card question.
+  const asks=[];
+  const {send,excerpts,pending}=new Function('ST','stCall','stPersonaName','cardCrushonId','pngCardCrushonId','pngCardPartial','stAsk','window','updatePrompt','crypto',
+    'let stSending=false,lastPreviewExcerpts=null,stPending=null;'+sender+'; return {send:stSendEntries,excerpts:()=>lastPreviewExcerpts,pending:()=>stPending};')(
+    ST,api,async()=>'User',()=>'bot',()=>'bot',()=>!!opts.partial,async msg=>{asks.push(msg);return opts.choice??'ok';},
+    {confirm:()=>opts.approve??true},()=>{},webcrypto);
   const items=chats=>chats.map(data=>({name:'story.jsonl',data:jsonl(data)}));
-  return {files,writes,excerpts,run:(...chats)=>send(items(chats),opts.preview),
+  return {files,writes,excerpts,pending,asks,ST,send:(list,preview=opts.preview)=>send(list,preview),run:(...chats)=>send(items(chats),opts.preview),
     withCard:(...chats)=>send([{name:'AI.png',data:new Uint8Array([1])},...items(chats)],opts.preview)};
 }
 
@@ -472,6 +476,98 @@ test('shared character-wide memory alone cannot identify a branch point',async()
   assert.deepEqual(f.writes,[]);
 });
 
+test('a preview can be sent afterwards from the same files, once',async()=>{
+  const f=fixture({Old:chat('AB')},{preview:true});
+  const preview=await f.run(chat('ABCD'));
+  assert.deepEqual(f.writes,[]);
+  assert.equal(preview.out.pending,true);
+  assert.match(preview.text,/Send these to ST now/);
+  const saved=f.pending();
+  assert.ok(saved);
+  const sent=await f.send(saved.items,false);
+  assert.deepEqual(sent.out.failed,[]);
+  assert.deepEqual(f.writes,['Old']);
+  assert.equal(f.files.get('Old').at(-1).mes,'D');
+  assert.equal(f.pending(),null);
+  assert.equal(sent.out.pending,undefined);
+});
+test('a preview that loses the ST connection keeps nothing to send',async()=>{
+  const f=fixture({Old:chat('AB')},{preview:true,intercept:p=>{ if(p.endsWith('/chats')) f.ST.connected=false; }});
+  const preview=await f.run(chat('ABC'));
+  assert.equal(f.pending(),null);
+  assert.equal(preview.out.pending,undefined);
+  assert.doesNotMatch(preview.text,/Send these to ST now/);
+});
+test('a new preview or send replaces the waiting preview',async()=>{
+  const opts={preview:true}, f=fixture({Old:chat('AB')},opts);
+  await f.run(chat('ABC'));
+  const first=f.pending();
+  await f.run(chat('ABCD'));
+  assert.notEqual(f.pending(),first);
+  opts.preview=false;
+  await f.run(chat('ABCD'));
+  assert.equal(f.pending(),null);
+});
+test('preview lists partial cards without asking',async()=>{
+  const f=fixture({},{newCard:true,partial:true,preview:true});
+  const result=await f.withCard(chat('AB'));
+  assert.deepEqual(f.asks,[]);
+  assert.match(result.text,/1 partial card .*would be added: AI\. The real send asks/);
+  assert.equal(result.out.cards,1);
+});
+test('partial card: send anyway imports it',async()=>{
+  const f=fixture({},{newCard:true,partial:true,choice:'ok'});
+  const result=await f.withCard(chat('AB'));
+  assert.equal(f.asks.length,1);
+  assert.match(f.asks[0],/creator hid the definition[\s\S]*• AI/);
+  assert.equal(result.out.cards,1);
+  assert.deepEqual(result.out.failed,[]);
+  assert.equal(f.files.size,1);
+});
+test('partial card: skip leaves the card and reports its chats',async()=>{
+  const f=fixture({},{newCard:true,partial:true,choice:'extra'});
+  const result=await f.withCard(chat('AB'));
+  assert.equal(result.out.cards,0);
+  assert.match(result.text,/AI\.png \(partial card, skipped\)/);
+  assert.match(result.text,/No matching ST card/);
+  assert.deepEqual(f.writes,[]);
+});
+test('partial card: cancel changes nothing and keeps the preview waiting',async()=>{
+  const opts={newCard:true,partial:true,preview:true,choice:'cancel'}, f=fixture({},opts);
+  await f.withCard(chat('AB'));
+  const saved=f.pending();
+  const result=await f.send(saved.items,false);
+  assert.equal(result.out.cancelled,true);
+  assert.match(result.text,/^Send cancelled\. Nothing was changed in ST\./);
+  assert.deepEqual(f.writes,[]);
+  assert.equal(result.out.cards,0);
+  assert.equal(f.pending(),saved);
+});
+test('partial card already in ST is not asked about',async()=>{
+  const f=fixture({},{partial:true,choice:'cancel'});
+  const result=await f.withCard(chat('AB'));
+  assert.deepEqual(f.asks,[]);
+  assert.equal(result.out.cardsHad,1);
+});
+test('partial marker survives the PNG round trip',()=>{
+  const start=js.indexOf('  function cardCrushonId'), end=js.indexOf('  function embedCharaChunk');
+  const {partial,id}=new Function('PNG_SIG',js.slice(start,end)+'; return {partial:pngCardPartial,id:pngCardCrushonId};')([137,80,78,71,13,10,26,10]);
+  const png=card=>{
+    const text=new TextEncoder().encode('chara\0'+Buffer.from(JSON.stringify(card)).toString('base64'));
+    const out=new Uint8Array(8+12+text.length);
+    out.set([137,80,78,71,13,10,26,10]);
+    new DataView(out.buffer).setUint32(8,text.length);
+    out.set([0x74,0x45,0x58,0x74],12);
+    out.set(text,16);
+    return out;
+  };
+  const crushon={id:'0f0f0f0f-1111-2222-3333-444444444444'};
+  assert.equal(partial(png({data:{extensions:{crushon:{...crushon,definition_hidden:true}}}})),true);
+  assert.equal(partial(png({data:{extensions:{crushon}}})),false);
+  assert.equal(id(png({data:{extensions:{crushon}}})),crushon.id);
+  assert.equal(partial(new Uint8Array([1])),false);
+  assert.ok(js.includes('data.extensions.crushon.definition_hidden = true;'));
+});
 test('userscript and manual install copy match',()=>{
   assert.equal(js,readFileSync(new URL('../CrushOn-Exporter-Plus.user.md',import.meta.url),'utf8'));
 });

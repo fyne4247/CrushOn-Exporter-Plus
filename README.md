@@ -1,4 +1,4 @@
-# CrushOn Exporter Plus v3.0.6
+# CrushOn Exporter Plus v3.1.0
 
 A userscript that backs up [CrushOn.AI](https://crushon.ai/) chats, memories, and character cards for offline reading or import into SillyTavern.
 
@@ -62,7 +62,7 @@ CHAT works independently of any extension or server plugin. Back up your ST chat
 
 1. Enable **CHAT** and choose ONE, ALL or Master export as usual.
 2. Click **⚙ → Debug → Preview ST changes** to check ONE, ALL or the current selection once. Use **Preview ST master export** for all chats. Local downloads still run. Preview skips both ST card uploads and chat writes, so a new character needs an existing ST card for a full preview.
-3. To apply, run your normal export. **↓ is always a normal export**, not a preview. The first change to an existing chat asks once for the batch. Cancel skips updates to existing chats. New cards and independent new chats can still be added.
+3. To apply, press **Send these to ST now** in the preview's result window (or **Debug → Send last preview to ST** later). It sends the files the preview already read, so CrushOn is not read again; ST is read again before anything is written, and the CHAR and CHAT switches apply as they are at that moment. The waiting preview is dropped by the next preview or send, a changed ST connection, or a reload. You can also run your normal export instead. **↓ is always a normal export**, not a preview. The first change to an existing chat asks once for the batch. Cancel skips updates to existing chats. New cards and independent new chats can still be added.
 
 | What the exporter finds | Result |
 | --- | --- |
@@ -73,6 +73,8 @@ CHAT works independently of any extension or server plugin. Back up your ST chat
 | Incomplete history, unverifiable endpoint or ambiguous match | Report the problem and leave that chat alone |
 
 The new branch starts with the exported CrushOn messages. The exporter leaves the original MemoryBooks and lorebooks in place. It does not copy or roll back books for the child. Installed ST extensions may act when you open the branch. New inactive swipes on already synced messages are not merged. Keep persona names and the Skip “continue” option consistent to avoid apparent differences.
+
+**Partial cards.** When a character's creator hid its definition, the card holds only the description and greeting (no personality, scenario or example dialogue). Preview lists such cards; a real send asks first: **Send anyway**, **Skip these**, or **Cancel send** (nothing is changed in ST). A partial card that ST already has is not asked about. Private characters that belong to someone else are never exported.
 
 If preview proposes a new branch, check the comparison below it. It lists how many conversation messages matched each ST chat and why matching stopped. A new branch number is a free filename, not the incoming branch ID. “Recorded finished branch link” only marks an existing link as complete; it does not change the conversation.
 

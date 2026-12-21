@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter Plus v3
 // @namespace    co-export-plus
-// @version      3.0.6
+// @version      3.1.0
 // @description  Export selected CrushOn chats, introductions and character cards, preview SillyTavern updates, and link diverging storylines as branches.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -54,6 +54,9 @@
   // ====================================================================
   let stSending=false;
   let lastPreviewExcerpts=null; // An empty array means preview ran without text mismatches.
+  // The files the last preview checked, so they can be sent without reading CrushOn again.
+  // {items, generation}. Cleared by the next send or preview, and by a reload.
+  let stPending=null;
   const ST = {
     url: String(coGetValue('co_st_url', 'http://127.0.0.1:8000') || '').replace(/\/+$/, ''),
     enabled: coGetValue('co_st_enabled', false) === true,
@@ -543,6 +546,9 @@
     const out = {preview:run.preview, changes:[], cards: 0, cardsHad: 0, chatsHad: 0, failed: [], skipped: [], warnings: run.warnings};
     if(stSending){ out.failed.push('Another send is running'); return stSendReport(out); }
     stSending=true;
+    const previous=stPending;
+    stPending=null;
+    let readAll=false;
     try{
       if(!ST.enabled || !ST.connected) throw new Error('SillyTavern disconnected before export');
       const cards = [], chats = [];
@@ -565,6 +571,32 @@
       let known = await stLoadCharacters();
       const persona = chats.length ? await stPersonaName() : '';
 
+      // Partial cards: the creator hid the definition, so the card has no
+      // personality, scenario or example dialogue. Ask before importing them.
+      const label = c => c.name.replace(/^.*\//, '').replace(/\.png$/i, '');
+      const partial = new Set(cards.filter(c => {
+        const id = pngCardCrushonId(c.data);
+        return !(id && known.has(id)) && pngCardPartial(c.data);
+      }));
+      if(partial.size){
+        const names = [...partial].map(label);
+        const what = `${names.length} partial card${names.length === 1 ? '' : 's'} (the creator hid the definition, so no personality, scenario or example dialogue; only the description and greeting)`;
+        if(run.preview){
+          run.warnings.push(`${what} would be added: ${names.join(', ')}. The real send asks before adding them.`);
+        }else{
+          const choice = await stAsk(
+            `${what}:\n${names.map(n => '• ' + n).join('\n')}\n\nSend them anyway, skip them, or cancel the whole send? Chats for a skipped character only go through if ST already has its card.`,
+            {okText:'Send anyway', extraText:'Skip these', cancelText:'Cancel send'});
+          if(choice === 'cancel'){
+            out.cancelled = true;
+            if(previous && previous.items === items) stPending = previous;
+            return stSendReport(out);
+          }
+          if(choice === 'ok') partial.clear();
+          else names.forEach(n => out.skipped.push(n + '.png (partial card, skipped)'));
+        }
+      }
+
       // 1) cards first, so chats have something to attach to
       let done = 0;
       for(const c of cards){
@@ -572,6 +604,7 @@
         updatePrompt(`${run.preview?'Previewing':'Sending to'} SillyTavern… card ${done}/${cards.length}`, {ok:false, cancel:false});
         const id = pngCardCrushonId(c.data);
         if(id && known.has(id)){ out.cardsHad++; continue; }
+        if(!run.preview && partial.has(c)) continue;
         try{
           if(run.preview){ out.cards++; continue; }
           if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed');
@@ -604,6 +637,7 @@
           else out.chatsHad++;
         }catch(e){ libraries.clear(); out.failed.push(ch.name + ': ' + (e?.message || e)); }
       }
+      readAll=true;
     }catch(e){
       out.failed.push(String(e?.message || e));
     }finally{ stSending=false; }
@@ -611,6 +645,12 @@
       lastPreviewExcerpts=run.excerpts;
       out.comparisons=run.comparisons.map(c=>[`Comparison for ${c.branch}:`,...c.lines].join('\n'));
       out.hasExcerpts=!!run.excerpts.length;
+      // Per-file problems still allow a send: a card that preview could not
+      // add, for example, gets added for real. A broken connection does not.
+      if(readAll && ST.connected && ST.generation===generation){
+        stPending={items, generation};
+        out.pending=true;
+      }
     }
     return stSendReport(out);
   }
@@ -623,6 +663,7 @@
       for(const change of out.changes) lines.push(change);
     }
     if(out.preview) lines.unshift('PREVIEW ONLY — proposed results. No changes made in ST.');
+    if(out.cancelled) lines.unshift('Send cancelled. Nothing was changed in ST.');
     if(out.skipped.length) lines.push(`${out.skipped.length} file(s) skipped:`, ...out.skipped);
     if(out.warnings?.length){
       lines.push(`${out.warnings.length} warning(s):`);
@@ -634,6 +675,7 @@
     }
     if(out.comparisons?.length) lines.push('',...out.comparisons);
     if(out.hasExcerpts) lines.push('Debug → Inspect text differences for private excerpts (first 20).');
+    if(out.pending) lines.push('', 'Happy with this? Send these to ST now applies it from the copy already read, without reading CrushOn again. ST is checked again before anything is written.');
     return {text: lines.join('\n'), out};
   }
 
@@ -1139,6 +1181,7 @@
     debug.append(
       Object.assign(mk('Preview ST changes',()=>previewST()),{id:'coStPreview',title:'Run once for ONE, ALL or selected chats. Local downloads still run.'}),
       mk('Preview ST master export',()=>previewST(true)),
+      Object.assign(mk('Send last preview to ST',()=>sendPendingPreview()),{title:'Applies the last preview without reading CrushOn again.'}),
       mk('Inspect text differences (private)…',()=>{
         closeMenus();
         if(!lastPreviewExcerpts) return showPrompt('Run Preview ST changes first.',{cancel:false});
@@ -1329,7 +1372,7 @@
       <div class="coHelpBody">
         <h3>The bar</h3>
         <p><b>PNG · JSONL · TXT</b> pick what gets saved: the character card, a SillyTavern chat file, a plain-text transcript. Green = on. Enable the SillyTavern connection in settings to show orange CHAR and CHAT switches for sending cards and chats. They apply to every export and are remembered.</p>
-        <p><b>CHAT</b> checks complete histories against ST, appends missing replies and creates linked branches for different continuations. Close affected chats in ST before syncing. Use <b>Debug → Preview ST changes</b> to check once without writing to ST. Local downloads still run. The ↓ button always runs a normal export.</p>
+        <p><b>CHAT</b> checks complete histories against ST, appends missing replies and creates linked branches for different continuations. Close affected chats in ST before syncing. Use <b>Debug → Preview ST changes</b> to check once without writing to ST. Local downloads still run. If the preview looks right, <b>Send these to ST now</b> (or <b>Debug → Send last preview to ST</b>) applies it without reading CrushOn again. Partial cards, whose creator hid the definition, are listed in the preview and asked about before they are sent. The ↓ button always runs a normal export.</p>
         <p>With only <b>PNG</b> selected on a character page, <b>↓</b> exports one character card with its JSON embedded. Chat and branch settings apply when you select <b>TXT</b> or <b>JSONL</b>.</p>
         <p><b>ONE</b> saves the open storyline. <b>ALL</b> saves every storyline for this character in a .zip. With <b>Include branches</b> off, ONE saves the visible branch and ALL saves the newest branch of each storyline. Turn it on to save every branch of each selected storyline.</p>
         <p>Exports start where the page does: the character's greeting (when CrushOn adds it from the character), then the chat's older messages that CrushOn keeps outside the message tree, then the rest. Works with or without the chat id in the address.</p>
@@ -1399,6 +1442,44 @@
   function hidePrompt(){
     const n=$('#coPrompt');
     n.style.display='none';
+  }
+
+  // Three-way question in the open prompt. Resolves 'ok', 'extra' or 'cancel'.
+  function stAsk(message,{okText,extraText,cancelText}){
+    return new Promise(resolve=>showPrompt(message,{
+      okText, extraText, cancelText, extra:true,
+      onOK:()=>resolve('ok'), onExtra:()=>resolve('extra'), onCancel:()=>resolve('cancel')
+    }));
+  }
+
+  // Buttons for an export's result window: a preview that can be sent offers it.
+  function stResultButtons(sent){
+    return sent?.out.pending && stPending
+      ? {okText:'Send these to ST now', cancelText:'Close', onOK:sendPendingPreview, onCancel:hidePrompt}
+      : {okText:'ok', cancel:false, onOK:hidePrompt};
+  }
+
+  // Sends what the last preview checked. CrushOn is not read again; the
+  // sender reads ST again, so changes made in ST since the preview count.
+  async function sendPendingPreview(){
+    closeMenus();
+    const pending=stPending, go=$('#coGo');
+    if(!pending) return showPrompt('No preview is waiting to be sent. Run Debug → Preview ST changes first.',{cancel:false});
+    if(stSending || go?.disabled) return showPrompt('Another export is running. Try again when it finishes.',{cancel:false});
+    if(!ST.enabled || !ST.connected || ST.generation!==pending.generation){
+      stPending=null;
+      return showPrompt('The SillyTavern connection changed since the preview. Run the preview again.',{cancel:false});
+    }
+    // Follow the CHAR and CHAT switches as they are now.
+    const items=pending.items.filter(it=>sendFormat(/\.png$/i.test(it.name) ? 'char' : 'chat'));
+    if(!items.length) return showPrompt('CHAR and CHAT are both off now, so there is nothing to send.',{cancel:false});
+    if(go) go.disabled=true;
+    showPrompt('Sending the previewed export to SillyTavern…',{ok:false,cancel:false});
+    try{
+      const sent=await stSendEntries(items,false);
+      updatePrompt('Sent from the preview. CrushOn was not read again.\n\n'+sent.text,{okText:'ok',cancel:false,onOK:hidePrompt});
+      setStatus(sent.out.cancelled ? 'ST send cancelled' : 'See SillyTavern export results', sent.out.failed.length || sent.out.cancelled ? 'warn' : 'ok');
+    }finally{ if(go) go.disabled=false; }
   }
 
   // ---------- Resize UI ----------
@@ -1906,7 +1987,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.0.6'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.1.0'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2886,7 +2967,7 @@
       lines.push('', 'Warnings:');
       manifest.warnings.forEach(w=>lines.push('– '+w));
     }
-    updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
+    updatePrompt(lines.join('\n'), stResultButtons(sent));
     setStatus(`exported ${tree.branches.length} branches`,sent?.out.failed.length || !manifest.capture.complete ? 'warn' : 'ok');
     return true;
   }
@@ -3252,7 +3333,7 @@
         ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
       (characterId || pickChats ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
-      (sendFormat('chat') || sendFormat('char') ? (preview ? 'ST preview only. ' : 'SillyTavern sending is on. ') : '')+
+      (sendFormat('chat') || sendFormat('char') ? (preview ? 'ST preview only. You can send the result to ST afterwards without reading CrushOn again. ' : 'SillyTavern sending is on. ') : '')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
       {okText:'Start', cancelText:'Cancel', onOK:()=>resolve(true), onCancel:()=>resolve(false)}));
     if(!go){ hidePrompt(); setStatus('bulk export cancelled','warn'); return false; }
@@ -3374,9 +3455,9 @@
       updatePrompt(['No chat branches were collected.', report].filter(Boolean).join('\n\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
-    let stText='', stProblems=[];
+    let stText='', stProblems=[], sent=null;
     if(remote.length && manifestFiles.length){
-      const sent=await stSendEntries(remote,preview);
+      sent=await stSendEntries(remote,preview);
       stText=sent.text;
       // Keep private ST filenames and server details out of shareable archives.
       stProblems=sent.out.failed.length ? [sent.out.failed.length+' ST operations need review. See the on-screen report.'] : [];
@@ -3411,7 +3492,7 @@
       memoryPart && !memoryPart.error ? `${memoryPart.totals.files} of ${memoryPart.totals.attempted} memories saved.` : '',
       zip && (report || stProblems.length) ? 'Details are in WARNINGS-AND-ERRORS.txt inside the ZIP.' : report
     ].filter(Boolean);
-    updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
+    updatePrompt(lines.join('\n'), stResultButtons(sent));
     setStatus(`bulk export: ${manifestFiles.length} branches`,report || stProblems.length ? 'warn' : 'ok');
     return true;
   }
@@ -4547,7 +4628,7 @@
         lines.push(...skipped);
       }
 
-      showPrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
+      showPrompt(lines.join('\n'), stResultButtons(sent));
       setStatus(
         remote.length ? 'See SillyTavern export results' : completed.length ? 'exported: ' + completed.map(x=>x.replace(/^•\s*/, '')).join(' + ') : 'export failed',
         !sent?.out.failed.length && (completed.length || remote.length) ? 'ok' : 'warn'
@@ -5764,6 +5845,15 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
   }
 
   function pngCardCrushonId(bytes){
+    return cardCrushonId(pngCardJson(bytes));
+  }
+
+  // True for a card whose creator hid the definition (see buildV2Card).
+  function pngCardPartial(bytes){
+    return pngCardJson(bytes)?.data?.extensions?.crushon?.definition_hidden === true;
+  }
+
+  function pngCardJson(bytes){
     if(!PNG_SIG.every((value, index)=>bytes[index]===value)) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const decoder = new TextDecoder();
@@ -5777,7 +5867,7 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
           try{
             const binary = atob(text.slice(6));
             const card = JSON.parse(decoder.decode(Uint8Array.from(binary, c=>c.charCodeAt(0))));
-            return cardCrushonId(card);
+            return card;
           }catch(_){ return null; }
         }
       }
@@ -6469,6 +6559,8 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
     );
 
     if(q.defHidden){
+      // Lets the ST sender spot a partial card from the PNG alone.
+      data.extensions.crushon.definition_hidden = true;
       data.creator_notes +=
         '\nNOTE: the creator hid this character’s definition on CrushOn, ' +
         'so personality / scenario / example dialogue were not available.';
