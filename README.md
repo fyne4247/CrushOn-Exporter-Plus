@@ -1,4 +1,4 @@
-# CrushOn Exporter Plus v3.0.6
+# CrushOn Exporter Plus v3.2.0
 
 A userscript that backs up [CrushOn.AI](https://crushon.ai/) chats, memories, and character cards for offline reading or import into SillyTavern.
 
@@ -31,7 +31,7 @@ When you select **TXT**, **JSONL**, or **CHAT**, the chat settings apply.
 | **⚙ → Export selected chats…** | Newest branch of each selected chat | Every branch of each selected chat |
 | **⚙ → Master export** | Newest branch of each chat in your Recent list | Every branch of each chat in your Recent list |
 
-To export a batch, open **⚙ → Export selected chats…**. In CrushOn’s chat drawer, check a character for all storylines and uncheck any exceptions. You can also start in a storyline panel and check individual chats. Selections carry across characters. **Cancel** clears the selection.
+To export a batch, open **⚙ → Export selected chats…**. In CrushOn’s chat drawer, check a character for all storylines and uncheck any exceptions. You can also start in a storyline panel and check individual chats. Selections carry across characters. The checkbox covers each portrait, so a click on the picture selects the chat instead of opening it. **Select all** checks every character and storyline shown; **Clear all** unchecks everything. The selection is remembered between visits, and selection mode reopens after a reload until you press **Close**.
 
 Press **Preview ST** to check the selection without writing to SillyTavern, or **Export selected** to run normally. Review the counts and any skipped selections before pressing **Start**. The batch uses your toolbar formats and branch settings. It skips account memories. If a name is unavailable, open the character card in the drawer and try again.
 
@@ -62,7 +62,7 @@ CHAT works independently of any extension or server plugin. Back up your ST chat
 
 1. Enable **CHAT** and choose ONE, ALL or Master export as usual.
 2. Click **⚙ → Debug → Preview ST changes** to check ONE, ALL or the current selection once. Use **Preview ST master export** for all chats. Local downloads still run. Preview skips both ST card uploads and chat writes, so a new character needs an existing ST card for a full preview.
-3. To apply, run your normal export. **↓ is always a normal export**, not a preview. The first change to an existing chat asks once for the batch. Cancel skips updates to existing chats. New cards and independent new chats can still be added.
+3. To apply, press **Send these to ST now** in the preview's result window (or **Debug → Send last preview to ST** later). It sends the files the preview already read, so CrushOn is not read again; ST is read again before anything is written, and the CHAR and CHAT switches apply as they are at that moment. The waiting preview is dropped by the next preview or send, a changed ST connection, or a reload. You can also run your normal export instead. **↓ is always a normal export**, not a preview. The first change to an existing chat asks once for the batch. Cancel skips updates to existing chats. New cards and independent new chats can still be added.
 
 | What the exporter finds | Result |
 | --- | --- |
@@ -73,6 +73,14 @@ CHAT works independently of any extension or server plugin. Back up your ST chat
 | Incomplete history, unverifiable endpoint or ambiguous match | Report the problem and leave that chat alone |
 
 The new branch starts with the exported CrushOn messages. The exporter leaves the original MemoryBooks and lorebooks in place. It does not copy or roll back books for the child. Installed ST extensions may act when you open the branch. New inactive swipes on already synced messages are not merged. Keep persona names and the Skip “continue” option consistent to avoid apparent differences.
+
+**Partial cards.** When a character's creator hid its definition, the card holds only the description and greeting (no personality, scenario or example dialogue). Preview lists such cards; a real send asks first: **Send anyway**, **Skip these**, or **Cancel send** (nothing is changed in ST). A partial card that ST already has is not asked about. Private characters that belong to someone else are never exported.
+
+**Matching notes.** Blank lines or spaces around a message and Windows vs Mac line endings are not treated as edits; a line break inside a message still is. Chats saved with a different **Skip "continue" messages** setting still match unless "continue" messages actually make them differ, and then the error names the setting to change. A branch whose own path CrushOn returned whole is sent even if CrushOn left out messages elsewhere in that chat. Older exports without message IDs no longer block a character: one whose source URL names a different chat is ignored, and when one may be the same chat, the send asks once whether to create new copies or skip those chats. When several ST chats each hold the whole CrushOn chat and continue in ST only, the new branch links from the first instead of stopping. In a preview, chats for a card that would be added show as created. A message where ST shows a different swipe still matches when CrushOn's text is one of its swipes.
+
+**Long chats over CrushOn's history limit.** When CrushOn returns only the newer part of a chat, the send looks for an ST copy of that chat holding the message the capture starts after. If one exists, the older part comes from that copy and the report says which file it used; nothing past the limit is requested from CrushOn. With no such copy, the chat is not sent. ST copies saved before v3.1.0 match when their own path was whole, and an incomplete older copy that starts partway through a chat is left alone (and named in the report) when a whole copy is there to match.
+
+**One ST card for two CrushOn characters.** To keep another CrushOn character's chats on an existing ST card, add its CrushOn ID to that card's `extensions.crushon.merged_ids` list. The send then files those chats under that card and treats the other character's card as already in ST.
 
 If preview proposes a new branch, check the comparison below it. It lists how many conversation messages matched each ST chat and why matching stopped. A new branch number is a free filename, not the incoming branch ID. “Recorded finished branch link” only marks an existing link as complete; it does not change the conversation.
 

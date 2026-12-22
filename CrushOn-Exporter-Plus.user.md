@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CrushOn Exporter Plus v3
 // @namespace    co-export-plus
-// @version      3.0.6
+// @version      3.2.0
 // @description  Export selected CrushOn chats, introductions and character cards, preview SillyTavern updates, and link diverging storylines as branches.
 // @match        https://crushon.ai/*
 // @match        https://www.crushon.ai/*
@@ -54,6 +54,9 @@
   // ====================================================================
   let stSending=false;
   let lastPreviewExcerpts=null; // An empty array means preview ran without text mismatches.
+  // The files the last preview checked, so they can be sent without reading CrushOn again.
+  // {items, generation}. Cleared by the next send or preview, and by a reload.
+  let stPending=null;
   const ST = {
     url: String(coGetValue('co_st_url', 'http://127.0.0.1:8000') || '').replace(/\/+$/, ''),
     enabled: coGetValue('co_st_enabled', false) === true,
@@ -211,8 +214,10 @@
     if(!Array.isArray(list)) throw new Error('Unexpected SillyTavern character list');
     const byId = new Map();
     for(const c of list){
-      const id = cardCrushonId(c);
-      if(id) byId.set(id, byId.has(id) ? null : {avatar: c.avatar, name: c.name});
+      // merged_ids: other CrushOn characters whose chats belong on this card.
+      const merged = (c?.data?.extensions?.crushon || c?.extensions?.crushon)?.merged_ids;
+      const ids = new Set([cardCrushonId(c), ...(Array.isArray(merged) ? merged.map(x=>String(x).toLowerCase()) : [])]);
+      for(const id of ids) if(id) byId.set(id, byId.has(id) ? null : {avatar: c.avatar, name: c.name});
     }
     return byId;
   }
@@ -241,6 +246,9 @@
     return stExpandMacros(raw,name,character)===text;
   }
 
+  // Blank lines or spaces around a message, and CRLF vs LF, are not edits.
+  const stLoose = s => String(s ?? '').replace(/\r\n?/g, '\n').trim();
+
   function stMismatch(a,b,raw,previousUser,character){
     if(!a || !b) return 'history ended';
     const x=a.extra?.crushon, y=b.extra?.crushon;
@@ -254,8 +262,10 @@
     if(savedRole && sourceRole && savedRole!==sourceRole) return 'different CrushOn roles';
     if(!!a.is_system!==!!b.is_system && (!savedRole || !sourceRole))
       return 'different is_system flags; cannot verify original role';
-    if(a.mes===b.mes) return '';
-    if(stMatchesPersona(a.mes,raw,previousUser,character)) return '';
+    if(a.mes===b.mes || stLoose(a.mes)===stLoose(b.mes)) return '';
+    // ST shows another swipe, and CrushOn's text is one of its swipes.
+    if(Array.isArray(a.swipes) && a.swipes.some(t=>stLoose(t)===stLoose(b.mes))) return '';
+    if(typeof raw==='string' && stMatchesPersona(stLoose(a.mes),stLoose(raw),previousUser,character)) return '';
     return 'different message text';
   }
 
@@ -285,11 +295,55 @@
     return info;
   }
 
+  // path_complete: this branch's own root-to-leaf path is whole, even if
+  // CrushOn left out messages elsewhere in the tree.
+  const stComplete = cm => cm?.complete===true || cm?.path_complete===true;
+  // A path that reaches CrushOn's own first message is whole, even when
+  // CrushOn left out messages elsewhere. Exports before v3.1.0 have no
+  // path_complete but record that per branch. history_from_st: the start
+  // came from an ST copy (see stJoinStart).
+  const stWhole = cm => cm?.capture==='message_tree' && !cm.truncated_tail && (
+    !!cm.history_from_st || (stComplete(cm) && !cm.stopped_early && !cm.incomplete_ancestry) ||
+    (cm.incomplete_ancestry===false && !cm.stopped_early));
+  // CrushOn can return only the newest messages of a long chat (the plan's
+  // history limit). When an ST copy of this chat holds the message the capture
+  // starts after, take the older part from that copy. Uses nothing that was
+  // not already exported. Returns null when no ST copy holds it.
+  function stJoinStart(rows, sourceRows, candidates){
+    const first=rows.findIndex(r=>stId(r));
+    const parent=rows[first]?.extra?.crushon?.parent_message_id;
+    if(first<0 || !parent) return null;
+    for(const target of candidates){
+      const old=target.data, prev=stSource(old);
+      if(!stWhole(prev)) continue;
+      const at=old.findIndex((r,i)=>i>0 && stId(r)===parent);
+      if(at<0) continue;
+      const start=stStart(old), prefix=old.slice(start,at+1);
+      if(prefix.some(r=>!stId(r) || r.extra?.crushon?.memory)) continue;
+      // Keep the capture's own leading rows (card greeting, memories) first.
+      const lead=rows.slice(0,first), rest=rows.slice(first);
+      if(lead.some(r=>stId(r) && prefix.some(p=>stId(p)===stId(r)))) continue;
+      const copy=r=>{ const {branches,...extra}=r.extra||{}; return {...r,extra}; };
+      return {file:target.file, count:prefix.length, parent,
+        rows:[...lead,...prefix.map(copy),...rest],
+        source:[...sourceRows.slice(0,first),...prefix.map(copy),...sourceRows.slice(first)]};
+    }
+    return null;
+  }
+  const stHasContinue = data => data.slice(1).some(r=>r.is_user && stId(r) && isContinueText(r.mes));
+
   function stPlan(data, candidates, sourceRows,run){
     const cm=stSource(data);
-    if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || cm.complete!==true ||
-       cm.stopped_early || cm.incomplete_ancestry || cm.truncated_tail)
-      throw new Error('Need a complete CrushOn message tree. Save a local JSONL for partial captures.');
+    const start=stStart(data), startId=stId(data[start]);
+    // Two copies that start at the same message can be compared even when
+    // CrushOn did not return what came before it.
+    const sameStart=c=>!!startId && !!cm?.incomplete_ancestry && !!stSource(c.data)?.incomplete_ancestry &&
+      stId(c.data[stStart(c.data)])===startId && !stSource(c.data).truncated_tail;
+    const detachedOk=cm?.incomplete_ancestry && !cm.truncated_tail && candidates.some(sameStart);
+    if(!cm?.chat_id || !cm.character_id || cm.capture!=='message_tree' || (!stWhole(cm) && !detachedOk))
+      throw new Error(cm?.incomplete_ancestry && !cm.truncated_tail
+        ? 'CrushOn did not return the start of this chat (a history limit or a deleted message), and no ST copy holds the message it continues from.'
+        : 'Need a complete CrushOn message tree. Save a local JSONL for partial captures.');
     const ids=new Set();
     for(let i=1;i<data.length;i++){
       const row=data[i], id=stId(row);
@@ -301,12 +355,29 @@
     }
     if(!ids.size) throw new Error('No identified messages');
     if(!candidates.length) return {action:'create'};
-    const start=stStart(data);
+    for(const c of candidates){
+      const prev=stSource(c.data);
+      if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id)
+        throw new Error('Different capture settings or incomplete history in '+c.file);
+    }
+    // An incomplete older copy (one that starts partway through the chat) can't
+    // be lined up with this one. Leave it alone when a whole copy is there to
+    // match against; with none, stop rather than make a duplicate.
+    const usable=candidates.filter(c=>stWhole(cm) && stWhole(stSource(c.data)) || sameStart(c));
+    const skipped=candidates.filter(c=>!usable.includes(c));
+    if(!usable.length) throw new Error('Different capture settings or incomplete history in '+skipped[0].file);
+    run.noted ??= new Set();
+    for(const c of skipped) if(!stWhole(stSource(c.data)) && !run.noted.has(c.file)){
+      run.noted.add(c.file);
+      run.warnings.push(`Left ${c.file} alone: an incomplete older copy of a chat in this export (it starts partway through), so it can't be compared or updated.`);
+    }
+    candidates=usable;
     const ranked=candidates.map(target=>{
       const old=target.data, prev=stSource(old);
-      if(prev?.chat_id!==cm.chat_id || prev.character_id!==cm.character_id || prev.complete!==true ||
-        (prev.skip_continue!=null && prev.skip_continue!==cm.skip_continue))
-        throw new Error('Different capture settings or incomplete history in '+target.file);
+      // Mixed Skip "continue" settings only matter when the side that kept
+      // "continue" messages actually has some.
+      if(prev.skip_continue!=null && !!prev.skip_continue!==!!cm.skip_continue && stHasContinue(prev.skip_continue ? data : old))
+        throw new Error(`${target.file} was saved with Skip "continue" messages ${prev.skip_continue?'ON':'OFF'}; this export has it ${cm.skip_continue?'ON':'OFF'}, and "continue" messages make them differ. Set ⚙ → Skip "continue" messages to ${prev.skip_continue?'ON':'OFF'} and retry.`);
       const oldStart=stStart(old);
       let personaMatches=0;
       for(let shared=0;;shared++){
@@ -314,7 +385,7 @@
         const reason=stMismatch(old[index+1],data[incoming+1],sourceRows[incoming]?.mes,
           old[0].user_name,data[0].character_name);
         if(reason) return {target,shared,reason,index,incoming,personaMatches};
-        if(old[index+1].mes!==data[incoming+1].mes) personaMatches++;
+        if(stLoose(old[index+1].mes)!==stLoose(data[incoming+1].mes)) personaMatches++;
       }
     }).sort((a,b)=>b.shared-a.shared);
     if(run.preview){
@@ -346,7 +417,17 @@
     const match=choices[0], {target,shared,index,incoming,reason}=match;
     if(!shared || data[incoming].extra.crushon.memory)
       throw new Error(`No verified common message: ${reason} at conversation row ${shared+1}${shared?' after memory rows':''}`);
-    if(choices.length!==1) throw new Error('Multiple equally close chats. No changes made.');
+    // Several ST chats that each hold all of CrushOn's chat and then continue
+    // in ST only: the new branch is the same whichever one it links from.
+    const allCovered=choices.every(m=>m.incoming===data.length-1 && !m.target.data.slice(m.index+1).some(stId));
+    if(choices.length!==1 && !allCovered){
+      // A copy that matches all the way except for a message changed in ST is
+      // usually the real match.
+      const edited=ranked.find(m=>m.reason==='different message text' && m.shared>=ranked[0].shared-1);
+      throw new Error('Multiple equally close chats. No changes made.'+(edited
+        ? ` ${edited.target.file} matches up to row ${edited.shared+1}, where its text differs from CrushOn (edited in ST?). Debug → Inspect text differences shows it.`
+        : ''));
+    }
     const old=target.data, prev=stSource(old);
     if(index===old.length-1){
       const last=prev.sync_last_id || prev.leaf_message_id;
@@ -395,7 +476,7 @@
       const file=item.file_name.slice(0,-6);
       if(!names.has(file)) throw new Error('ST library changed during lookup');
       const meta=item.chat_metadata ?? (await stRead(call,card,file))[0].chat_metadata;
-      if(meta.crushon?.kind!=='memory' && meta.crushon?.capture!=='memory' && (meta.crushon || meta.imported_from==='crushon.ai')) entries.push({file,cm:meta.crushon});
+      if(meta.crushon?.kind!=='memory' && meta.crushon?.capture!=='memory' && (meta.crushon || meta.imported_from==='crushon.ai')) entries.push({file,cm:meta.crushon,url:meta.source_url});
     }
     return {names,entries};
   }
@@ -415,10 +496,16 @@
   }
 
   async function stSyncChat(call,card,ch,persona,library,run){
-    const {cm}=ch;
-    const candidates=[];
+    let {cm}=ch;
+    const candidates=[], legacy=[];
     for(const item of library.entries){
-      if(!item.cm?.chat_id) throw new Error('Unidentified CrushOn chat in ST: '+item.file);
+      if(!item.cm?.chat_id){
+        // Older exports carry no message IDs. The chat ID in their source URL,
+        // when there is one, rules them out for other chats.
+        const id=String(item.url||'').match(/\/chat\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i)?.[1]?.toLowerCase();
+        if(!id || id===String(cm.chat_id).toLowerCase()) legacy.push(item.file);
+        continue;
+      }
       if(item.cm.chat_id!==cm.chat_id) continue;
       if(!item.data){
         item.data=await stRead(call,card,item.file);
@@ -426,15 +513,35 @@
       }
       candidates.push(item);
     }
+    if(!candidates.length && legacy.length){
+      const files=legacy.join(', ');
+      if(run.preview) run.warnings.push(`${ch.name.replace(/^.*\//,'')} may already be in ST as an older export without message IDs (${files}). The real send asks before creating a new copy.`);
+      else{
+        if(run.legacyOk===undefined) run.legacyOk=await stAsk(
+          `Some chats may already be in ST as older exports without message IDs, which cannot be matched or updated. First one: ${files}.\n\nCreate new copies of those chats anyway, or skip them? The answer applies to this whole send.`,
+          {okText:'Create copies',cancelText:'Skip them'})==='ok';
+        if(!run.legacyOk) throw new Error(`Not created: ST may already have this chat as an older export without message IDs (${files}). Move that file out of ST's chats folder, or choose Create copies next time.`);
+      }
+    }
     const header={...ch.header,user_name:persona,character_name:card.name};
-    const rows=ch.rows.map(r=>{
+    let rows=ch.rows.map(r=>{
       const expand=s=>stExpandMacros(s,persona,card.name);
       const row={...r,name:r.is_user?persona:card.name,mes:expand(r.mes)};
       if(Array.isArray(r.swipes)) row.swipes=r.swipes.map(expand);
       return row;
     });
+    let sourceRows=ch.rows;
+    if(cm.incomplete_ancestry && !cm.truncated_tail && !cm.history_from_st){
+      const joined=stJoinStart(rows,ch.rows,candidates);
+      if(joined){
+        rows=joined.rows; sourceRows=joined.source;
+        cm={...cm,history_from_st:{file:joined.file,messages:joined.count,parent_message_id:joined.parent}};
+        header.chat_metadata={...header.chat_metadata,crushon:cm};
+        run.warnings.push(`${ch.name.replace(/^.*\//,'')}: CrushOn returned only the newer part of this chat, so its first ${joined.count} messages come from ST's ${joined.file}.`);
+      }
+    }
     const data=[header,...rows];
-    const {target,index,incoming,action}=stPlan(data,candidates,ch.rows,run);
+    const {target,index,incoming,action}=stPlan(data,candidates,sourceRows,run);
     if(run.preview && target){
       const comparison=run.comparisons.at(-1);
       comparison.lines[comparison.files.indexOf(target.file)]+=' (selected)';
@@ -543,6 +650,9 @@
     const out = {preview:run.preview, changes:[], cards: 0, cardsHad: 0, chatsHad: 0, failed: [], skipped: [], warnings: run.warnings};
     if(stSending){ out.failed.push('Another send is running'); return stSendReport(out); }
     stSending=true;
+    const previous=stPending;
+    stPending=null;
+    let readAll=false;
     try{
       if(!ST.enabled || !ST.connected) throw new Error('SillyTavern disconnected before export');
       const cards = [], chats = [];
@@ -565,6 +675,32 @@
       let known = await stLoadCharacters();
       const persona = chats.length ? await stPersonaName() : '';
 
+      // Partial cards: the creator hid the definition, so the card has no
+      // personality, scenario or example dialogue. Ask before importing them.
+      const label = c => c.name.replace(/^.*\//, '').replace(/\.png$/i, '');
+      const partial = new Set(cards.filter(c => {
+        const id = pngCardCrushonId(c.data);
+        return !(id && known.has(id)) && pngCardPartial(c.data);
+      }));
+      if(partial.size){
+        const names = [...partial].map(label);
+        const what = `${names.length} partial card${names.length === 1 ? '' : 's'} (the creator hid the definition, so no personality, scenario or example dialogue; only the description and greeting)`;
+        if(run.preview){
+          run.warnings.push(`${what} would be added: ${names.join(', ')}. The real send asks before adding them.`);
+        }else{
+          const choice = await stAsk(
+            `${what}:\n${names.map(n => '• ' + n).join('\n')}\n\nSend them anyway, skip them, or cancel the whole send? Chats for a skipped character only go through if ST already has its card.`,
+            {okText:'Send anyway', extraText:'Skip these', cancelText:'Cancel send'});
+          if(choice === 'cancel'){
+            out.cancelled = true;
+            if(previous && previous.items === items) stPending = previous;
+            return stSendReport(out);
+          }
+          if(choice === 'ok') partial.clear();
+          else names.forEach(n => out.skipped.push(n + '.png (partial card, skipped)'));
+        }
+      }
+
       // 1) cards first, so chats have something to attach to
       let done = 0;
       for(const c of cards){
@@ -572,8 +708,14 @@
         updatePrompt(`${run.preview?'Previewing':'Sending to'} SillyTavern… card ${done}/${cards.length}`, {ok:false, cancel:false});
         const id = pngCardCrushonId(c.data);
         if(id && known.has(id)){ out.cardsHad++; continue; }
+        if(!run.preview && partial.has(c)) continue;
         try{
-          if(run.preview){ out.cards++; continue; }
+          if(run.preview){
+            out.cards++;
+            // Let this card's chats preview as new chats instead of failing.
+            if(id) known.set(id, {avatar:'\0preview:'+id, name:label(c), previewNew:true});
+            continue;
+          }
           if(ST.generation!==generation || !ST.connected) throw new Error('ST connection changed');
           const form = new FormData();
           form.append('avatar', new Blob([c.data], {type: 'image/png'}), stSafeName(c.name.replace(/^.*\//, '')));
@@ -598,12 +740,13 @@
           const card = known.get(String(ch.cm.character_id || '').toLowerCase());
           if(card===null) throw new Error('Multiple ST cards have this CrushOn ID');
           if(!card) throw new Error(run.preview ? 'Preview requires an existing ST card' : 'No matching ST card. Enable CHAR to send it too.');
-          if(!libraries.has(card.avatar)) libraries.set(card.avatar,await stInventory(call,card,run.newCards.has(card.avatar)));
+          if(!libraries.has(card.avatar)) libraries.set(card.avatar,card.previewNew ? {names:new Set(),entries:[]} : await stInventory(call,card,run.newCards.has(card.avatar)));
           const result=await stSyncChat(call,card,ch,persona,libraries.get(card.avatar),run);
           if(result) out.changes.push(result);
           else out.chatsHad++;
         }catch(e){ libraries.clear(); out.failed.push(ch.name + ': ' + (e?.message || e)); }
       }
+      readAll=true;
     }catch(e){
       out.failed.push(String(e?.message || e));
     }finally{ stSending=false; }
@@ -611,6 +754,12 @@
       lastPreviewExcerpts=run.excerpts;
       out.comparisons=run.comparisons.map(c=>[`Comparison for ${c.branch}:`,...c.lines].join('\n'));
       out.hasExcerpts=!!run.excerpts.length;
+      // Per-file problems still allow a send: a card that preview could not
+      // add, for example, gets added for real. A broken connection does not.
+      if(readAll && ST.connected && ST.generation===generation){
+        stPending={items, generation};
+        out.pending=true;
+      }
     }
     return stSendReport(out);
   }
@@ -623,6 +772,7 @@
       for(const change of out.changes) lines.push(change);
     }
     if(out.preview) lines.unshift('PREVIEW ONLY — proposed results. No changes made in ST.');
+    if(out.cancelled) lines.unshift('Send cancelled. Nothing was changed in ST.');
     if(out.skipped.length) lines.push(`${out.skipped.length} file(s) skipped:`, ...out.skipped);
     if(out.warnings?.length){
       lines.push(`${out.warnings.length} warning(s):`);
@@ -634,6 +784,7 @@
     }
     if(out.comparisons?.length) lines.push('',...out.comparisons);
     if(out.hasExcerpts) lines.push('Debug → Inspect text differences for private excerpts (first 20).');
+    if(out.pending) lines.push('', 'Happy with this? Send these to ST now applies it from the copy already read, without reading CrushOn again. ST is checked again before anything is written.');
     return {text: lines.join('\n'), out};
   }
 
@@ -677,9 +828,13 @@
   #coNativeSelection button{background:#47404c;color:white;border-radius:5px;padding:5px 9px}
   #coNativeSelection button:disabled{opacity:.5}
   a.coNativeStatic{position:relative}
-  button.coNativeCheck{position:absolute;top:4px;left:4px;z-index:5;width:22px;height:22px;background:#252525;color:white;border:2px solid white;border-radius:5px;box-shadow:0 1px 4px #000}
+  button.coNativeCheck{position:absolute;top:4px;left:4px;z-index:5;width:30px;height:30px;background:#252525;color:white;border:2px solid white;border-radius:5px;box-shadow:0 1px 4px #000}
   button.coNativeCheck[aria-checked="true"]{background:#883575}
   button.coNativeCheck[aria-checked="true"]::after{content:'✓'}
+  button.coNativeCheck{display:flex;align-items:center;justify-content:center;padding:0;cursor:pointer;font:bold 16px/1 system-ui}
+  button.coNativeCheck.coNativeCover{background:#0004;border:3px solid white;box-shadow:inset 0 0 0 1px #000a,0 1px 4px #000;font-size:28px}
+  button.coNativeCheck.coNativeCover:hover{background:#0003}
+  button.coNativeCheck.coNativeCover[aria-checked="true"]{background:#883575b3;border-color:#ffb3ec}
   #coPrompt .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   #coPrompt button{padding:10px 12px;border-radius:8px;border:1px solid #3a3a3a;background:#1b1b1c;color:#fff;cursor:pointer}
   #coPrompt .accent{border-color:#2e7;background-image:linear-gradient(#1e5,#0a3)}
@@ -979,7 +1134,11 @@
 
   // ---------- robust UI boot ----------
   function ensureUI(){
-    if(!$('#coBox')){ try{ buildMainUI(); }catch(e){} return; }
+    if(!$('#coBox')){
+      try{ buildMainUI(); }catch(e){}
+      if($('#coBox') && coGetValue(NATIVE_SELECTION_OPEN_KEY,false)) try{ startNativeSelection(); }catch(e){}
+      return;
+    }
     const box=$('#coBox');
     if(getComputedStyle(box).display==='none') box.style.display='';
     applyScale(UI_SCALE);
@@ -1139,6 +1298,7 @@
     debug.append(
       Object.assign(mk('Preview ST changes',()=>previewST()),{id:'coStPreview',title:'Run once for ONE, ALL or selected chats. Local downloads still run.'}),
       mk('Preview ST master export',()=>previewST(true)),
+      Object.assign(mk('Send last preview to ST',()=>sendPendingPreview()),{title:'Applies the last preview without reading CrushOn again.'}),
       mk('Inspect text differences (private)…',()=>{
         closeMenus();
         if(!lastPreviewExcerpts) return showPrompt('Run Preview ST changes first.',{cancel:false});
@@ -1329,7 +1489,7 @@
       <div class="coHelpBody">
         <h3>The bar</h3>
         <p><b>PNG · JSONL · TXT</b> pick what gets saved: the character card, a SillyTavern chat file, a plain-text transcript. Green = on. Enable the SillyTavern connection in settings to show orange CHAR and CHAT switches for sending cards and chats. They apply to every export and are remembered.</p>
-        <p><b>CHAT</b> checks complete histories against ST, appends missing replies and creates linked branches for different continuations. Close affected chats in ST before syncing. Use <b>Debug → Preview ST changes</b> to check once without writing to ST. Local downloads still run. The ↓ button always runs a normal export.</p>
+        <p><b>CHAT</b> checks complete histories against ST, appends missing replies and creates linked branches for different continuations. Close affected chats in ST before syncing. Use <b>Debug → Preview ST changes</b> to check once without writing to ST. Local downloads still run. If the preview looks right, <b>Send these to ST now</b> (or <b>Debug → Send last preview to ST</b>) applies it without reading CrushOn again. Partial cards, whose creator hid the definition, are listed in the preview and asked about before they are sent. The ↓ button always runs a normal export.</p>
         <p>With only <b>PNG</b> selected on a character page, <b>↓</b> exports one character card with its JSON embedded. Chat and branch settings apply when you select <b>TXT</b> or <b>JSONL</b>.</p>
         <p><b>ONE</b> saves the open storyline. <b>ALL</b> saves every storyline for this character in a .zip. With <b>Include branches</b> off, ONE saves the visible branch and ALL saves the newest branch of each storyline. Turn it on to save every branch of each selected storyline.</p>
         <p>Exports start where the page does: the character's greeting (when CrushOn adds it from the character), then the chat's older messages that CrushOn keeps outside the message tree, then the rest. Works with or without the chat id in the address.</p>
@@ -1338,7 +1498,7 @@
 
         <h3>Export</h3>
         <p><b>Memories:</b> on a memory's page (crushon.ai/memory/…), <b>↓</b> saves that memory. On your account page, <b>↓</b> saves all your memories (private, public and unlisted) as one .zip, a folder per character. CrushOn keeps at most 100 messages per memory; when it lists more for one (say 544), the rest isn't stored, so the file is marked incomplete and keeps CrushOn's summary of it.</p>
-        <p><b>Export selected chats…</b> adds checkboxes to CrushOn chat links. Select a character for all its storylines, uncheck any exceptions, or select individual chats across characters. Choose Preview ST or Export selected. Account memories are excluded.</p>
+        <p><b>Export selected chats…</b> adds checkboxes to CrushOn chat links. Select a character for all its storylines, uncheck any exceptions, or select individual chats across characters. The checkbox covers each portrait, so clicking the picture selects instead of opening the chat. <b>Select all</b> checks everything shown; <b>Clear all</b> unchecks everything. The selection is remembered between visits, and selection mode reopens after a reload until you press <b>Close</b>. Choose Preview ST or Export selected. Account memories are excluded.</p>
         <p><b>Master export</b> saves every chat in your Recent list into one .zip, a folder per character: every branch of each chat with <b>Include branches</b> on, or each chat's newest branch with it off. Your memories are added in a Memories/ folder beside Chats/ (turn that off with ⚙ → Include memories in Master export, or save only memories with ⚙ → Memories only), and WARNINGS-AND-ERRORS.txt is included when there are export problems. It asks CrushOn for one thing every ~2 s, so a big account takes several minutes. Keep the tab open. You can stop at any time and keep what was collected. Use a computer; phones can run out of memory.</p>
         <p><b>HTML export (this chat)</b> saves the chat on screen as a styled page for offline reading.</p>
 
@@ -1399,6 +1559,44 @@
   function hidePrompt(){
     const n=$('#coPrompt');
     n.style.display='none';
+  }
+
+  // Three-way question in the open prompt. Resolves 'ok', 'extra' or 'cancel'.
+  function stAsk(message,{okText,extraText,cancelText}){
+    return new Promise(resolve=>showPrompt(message,{
+      okText, extraText, cancelText, extra:!!extraText,
+      onOK:()=>resolve('ok'), onExtra:()=>resolve('extra'), onCancel:()=>resolve('cancel')
+    }));
+  }
+
+  // Buttons for an export's result window: a preview that can be sent offers it.
+  function stResultButtons(sent){
+    return sent?.out.pending && stPending
+      ? {okText:'Send these to ST now', cancelText:'Close', onOK:sendPendingPreview, onCancel:hidePrompt}
+      : {okText:'ok', cancel:false, onOK:hidePrompt};
+  }
+
+  // Sends what the last preview checked. CrushOn is not read again; the
+  // sender reads ST again, so changes made in ST since the preview count.
+  async function sendPendingPreview(){
+    closeMenus();
+    const pending=stPending, go=$('#coGo');
+    if(!pending) return showPrompt('No preview is waiting to be sent. Run Debug → Preview ST changes first.',{cancel:false});
+    if(stSending || go?.disabled) return showPrompt('Another export is running. Try again when it finishes.',{cancel:false});
+    if(!ST.enabled || !ST.connected || ST.generation!==pending.generation){
+      stPending=null;
+      return showPrompt('The SillyTavern connection changed since the preview. Run the preview again.',{cancel:false});
+    }
+    // Follow the CHAR and CHAT switches as they are now.
+    const items=pending.items.filter(it=>sendFormat(/\.png$/i.test(it.name) ? 'char' : 'chat'));
+    if(!items.length) return showPrompt('CHAR and CHAT are both off now, so there is nothing to send.',{cancel:false});
+    if(go) go.disabled=true;
+    showPrompt('Sending the previewed export to SillyTavern…',{ok:false,cancel:false});
+    try{
+      const sent=await stSendEntries(items,false);
+      updatePrompt('Sent from the preview. CrushOn was not read again.\n\n'+sent.text,{okText:'ok',cancel:false,onOK:hidePrompt});
+      setStatus(sent.out.cancelled ? 'ST send cancelled' : 'See SillyTavern export results', sent.out.failed.length || sent.out.cancelled ? 'warn' : 'ok');
+    }finally{ if(go) go.disabled=false; }
   }
 
   // ---------- Resize UI ----------
@@ -1906,7 +2104,7 @@
   // This section reads only. It never sends, edits, deletes or switches anything.
   const TREE_PROC = 'chat.getMessageHistory';
   const TREE_MAX_PAGES = 25;
-  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.0.6'; } })();
+  const SCRIPT_VERSION = (()=>{ try{ return GM_info.script.version; }catch(_){ return '3.2.0'; } })();
 
   // ---- request pacing ----
   const PACE = { last:0, minGap:400, jitter:0, cancelled:false };
@@ -2460,6 +2658,7 @@
     const {nodes, tree, aiName, route, exportedAt, fetched, renderedLeafId, sourceUrl}=ctx;
     const treeComplete=fetched.complete && !tree.detached.length && !tree.missingChildren.size;
     const branchComplete=treeComplete && !b.detachedRoot && !b.truncatedTail;
+    const pathComplete=fetched.complete && !fetched.stoppedEarly && !b.detachedRoot && !b.truncatedTail;
     const firstTime=b.path.map(id=>nodeTime(nodes.get(id))).find(t=>t!==null);
     const header={
       user_name:'unused',
@@ -2481,6 +2680,7 @@
           ...(ctx.chatName ? {chat_name:ctx.chatName} : {}),
           capture:'message_tree',
           complete:branchComplete,
+          path_complete:pathComplete,
           pages_fetched:fetched.pages,
           stopped_early:!!fetched.stoppedEarly,
           branch_id:b.id,
@@ -2886,7 +3086,7 @@
       lines.push('', 'Warnings:');
       manifest.warnings.forEach(w=>lines.push('– '+w));
     }
-    updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
+    updatePrompt(lines.join('\n'), stResultButtons(sent));
     setStatus(`exported ${tree.branches.length} branches`,sent?.out.failed.length || !manifest.capture.complete ? 'warn' : 'ok');
     return true;
   }
@@ -3012,16 +3212,29 @@
     return `CrushOn Exporter — warnings and errors\nExported ${exportedAt} (v${SCRIPT_VERSION})\n\n`+L.join('\n').trim()+'\n';
   }
 
+  const NATIVE_SELECTION_KEY='nativeSelection', NATIVE_SELECTION_OPEN_KEY='nativeSelectionOpen';
   function startNativeSelection(){
     closeMenus();
     if($('#coNativeSelection') || $('#coGo')?.disabled || noFormatPicked()) return;
-    const whole=new Set(), individual=new Map(), excluded=new Set(), names=new Map();
+    // The last selection is kept between visits, and selection mode
+    // reopens after a reload until Close is pressed.
+    const saved=coGetValue(NATIVE_SELECTION_KEY,null)||{};
+    const list=v=>Array.isArray(v)?v:[];
+    const whole=new Set(list(saved.whole)), excluded=new Set(list(saved.excluded));
+    const individual=new Map(list(saved.individual).filter(e=>Array.isArray(e) && e[1]?.characterId));
+    const names=new Map(list(saved.names).filter(Array.isArray));
+    coSetValue(NATIVE_SELECTION_OPEN_KEY,true);
+    function save(){
+      coSetValue(NATIVE_SELECTION_KEY,{whole:[...whole],individual:[...individual],excluded:[...excluded],names:[...names]});
+    }
     const bar=el('div',{id:'coNativeSelection',role:'region','aria-label':'Export selection'});
     const status=el('span',{'aria-live':'polite'});
+    const all=el('button',{id:'coSelectAll',type:'button',textContent:'Select all',title:'Check every character and storyline shown in CrushOn’s chat list'});
+    const none=el('button',{id:'coClearAll',type:'button',textContent:'Clear all',title:'Uncheck everything, including selections not shown now'});
     const start=el('button',{id:'coExportSelected',type:'button',textContent:'Export selected'});
     const inspect=el('button',{id:'coPreviewSelected',type:'button',textContent:'Preview ST'});
-    const cancel=el('button',{type:'button',textContent:'Cancel'});
-    bar.append(status,start,inspect,cancel);
+    const cancel=el('button',{type:'button',textContent:'Close',title:'Leave selection mode. The selection is kept for next time.'});
+    bar.append(status,all,none,start,inspect,cancel);
     document.body.append(bar);
 
     // The drawer may mount in a portal or replace its contents when a
@@ -3051,6 +3264,48 @@
       button.parentElement?.classList.remove('coNativeStatic');
       button.remove();
     }
+    // Cover the link's portrait, so a click meant for the checkbox does not
+    // open the chat. Links without a visible picture keep a corner box.
+    function fitCheck(button,a){
+      const img=[...a.querySelectorAll('img')].find(i=>i.offsetWidth>=24 && i.offsetHeight>=24);
+      const pic=img && (img.parentElement!==a && img.parentElement.offsetWidth<=img.offsetWidth+8 ? img.parentElement : img);
+      if(img && !img.complete) img.addEventListener('load',schedule,{once:true});
+      if(!pic){
+        if(button.classList.contains('coNativeCover')){ button.classList.remove('coNativeCover'); button.removeAttribute('style'); }
+        return;
+      }
+      const ar=a.getBoundingClientRect(), pr=pic.getBoundingClientRect();
+      const style={left:Math.round(pr.left-ar.left-a.clientLeft)+'px',top:Math.round(pr.top-ar.top-a.clientTop)+'px',
+        width:Math.round(pr.width)+'px',height:Math.round(pr.height)+'px',borderRadius:getComputedStyle(pic).borderRadius||'6px'};
+      button.classList.add('coNativeCover');
+      for(const [k,v] of Object.entries(style)) if(button.style[k]!==v) button.style[k]=v;
+    }
+    function toggle(cid,id,title){
+      const key=cid+'/'+id;
+      if(!id){
+        if(whole.has(cid)) whole.delete(cid);
+        else whole.add(cid);
+        for(const [key,chat] of individual) if(chat.characterId===cid) individual.delete(key);
+        for(const key of excluded) if(key.startsWith(cid+'/')) excluded.delete(key);
+      }else if(whole.has(cid)){
+        if(excluded.has(key)) excluded.delete(key); else excluded.add(key);
+      }else if(individual.has(key)) individual.delete(key);
+      else individual.set(key,{characterId:cid,conversationId:id,chatName:title});
+      save(); schedule();
+    }
+    all.onclick=()=>{
+      const shown=[...document.querySelectorAll('a[href*="/character/"][href*="/chat"]')].map(a=>({a,match:route(a)})).filter(x=>x.match);
+      for(const {match:{cid,id}} of shown) if(!id) whole.add(cid);
+      for(const {a,match:{cid,id}} of shown){
+        if(!id) continue;
+        const key=cid+'/'+id;
+        if(whole.has(cid)) excluded.delete(key);
+        else individual.set(key,{characterId:cid,conversationId:id,chatName:a.innerText.split('\n').map(t=>t.trim()).find(Boolean)||''});
+      }
+      for(const cid of whole) for(const [key,chat] of individual) if(chat.characterId===cid) individual.delete(key);
+      save(); schedule();
+    };
+    none.onclick=()=>{ whole.clear(); individual.clear(); excluded.clear(); save(); schedule(); };
     function draw(){
       frame=0;
       const links=document.querySelectorAll('a[href*="/character/"][href*="/chat"]');
@@ -3063,13 +3318,14 @@
         const {cid,id}=match, key=cid+'/'+id;
         let button=a.querySelector(':scope > .coNativeCheck');
         const title=a.innerText.split('\n').map(t=>t.trim()).find(Boolean)||'';
-        if(!id && title) names.set(cid,title);
+        if(!id && title && names.get(cid)!==title){ names.set(cid,title); save(); }
         if(!button){
           button=el('button',{type:'button',class:'coNativeCheck',role:'checkbox'});
           if(getComputedStyle(a).position==='static') a.classList.add('coNativeStatic');
           a.append(button);
         }
         stale.delete(button);
+        fitCheck(button,a);
         const selected=id ? (whole.has(cid) ? !excluded.has(key) : individual.has(key)) : whole.has(cid);
         button.setAttribute('aria-checked',String(selected));
         const label=id ? 'Select storyline: '+title : 'Select all storylines for '+(names.get(cid)||cid);
@@ -3079,31 +3335,28 @@
           e.preventDefault(); e.stopPropagation();
           const current=route(a);
           if(!current || current.cid!==cid || current.id!==id){ schedule(); return; }
-          if(!id){
-            if(whole.has(cid)) whole.delete(cid);
-            else whole.add(cid);
-            for(const [key,chat] of individual) if(chat.characterId===cid) individual.delete(key);
-            for(const key of excluded) if(key.startsWith(cid+'/')) excluded.delete(key);
-          }else if(whole.has(cid)){
-            if(excluded.has(key)) excluded.delete(key); else excluded.add(key);
-          }else if(individual.has(key)) individual.delete(key);
-          else individual.set(key,{characterId:cid,conversationId:id,chatName:title});
-          schedule();
+          toggle(cid,id,title);
         };
+        // Some lists open the chat on pointerdown; keep that from firing too.
+        button.onpointerdown=button.onmousedown=e=>e.stopPropagation();
       }
       stale.forEach(removeCheck);
       const msg=whole.size || individual.size
         ? [whole.size && (whole.size+' whole character(s)'),individual.size && (individual.size+' individual chat(s)'),excluded.size && (excluded.size+' excluded')].filter(Boolean).join(' · ')
         : found ? 'Check characters or storylines to export.' : 'Open CrushOn’s chat selector to choose chats.';
       if(status.textContent!==msg) status.textContent=msg;
-      inspect.disabled=start.disabled=!whole.size && !individual.size;
+      inspect.disabled=start.disabled=none.disabled=!whole.size && !individual.size;
+      all.disabled=!found;
     }
     let frame=0;
     function schedule(){ if(!frame) frame=requestAnimationFrame(draw); }
     const observer=new MutationObserver(schedule);
     observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['href','hidden','aria-hidden']});
+    window.addEventListener('resize',schedule);
     function close(){
       observer.disconnect(); cancelAnimationFrame(frame);
+      window.removeEventListener('resize',schedule);
+      coSetValue(NATIVE_SELECTION_OPEN_KEY,false);
       document.querySelectorAll('button.coNativeCheck').forEach(removeCheck);
       bar.remove();
     }
@@ -3252,7 +3505,7 @@
         ? (standalone ? 'The character card downloads as one PNG, if available. ' : 'The ZIP includes one PNG character card for all storylines, if available. ')
         : 'The ZIP includes one PNG card per character, if available. ') : '')+
       (characterId || pickChats ? '' : includeMemories ? 'Your memories are added too (a Memories/ folder), which takes a few more minutes. ' : 'Memories are off (⚙ → Include memories in Master export). ')+
-      (sendFormat('chat') || sendFormat('char') ? (preview ? 'ST preview only. ' : 'SillyTavern sending is on. ') : '')+
+      (sendFormat('chat') || sendFormat('char') ? (preview ? 'ST preview only. You can send the result to ST afterwards without reading CrushOn again. ' : 'SillyTavern sending is on. ') : '')+
       'Keep this tab open. You can stop at any time and keep what has been collected.\n\nStart?',
       {okText:'Start', cancelText:'Cancel', onOK:()=>resolve(true), onCancel:()=>resolve(false)}));
     if(!go){ hidePrompt(); setStatus('bulk export cancelled','warn'); return false; }
@@ -3374,9 +3627,9 @@
       updatePrompt(['No chat branches were collected.', report].filter(Boolean).join('\n\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
       return false;
     }
-    let stText='', stProblems=[];
+    let stText='', stProblems=[], sent=null;
     if(remote.length && manifestFiles.length){
-      const sent=await stSendEntries(remote,preview);
+      sent=await stSendEntries(remote,preview);
       stText=sent.text;
       // Keep private ST filenames and server details out of shareable archives.
       stProblems=sent.out.failed.length ? [sent.out.failed.length+' ST operations need review. See the on-screen report.'] : [];
@@ -3411,7 +3664,7 @@
       memoryPart && !memoryPart.error ? `${memoryPart.totals.files} of ${memoryPart.totals.attempted} memories saved.` : '',
       zip && (report || stProblems.length) ? 'Details are in WARNINGS-AND-ERRORS.txt inside the ZIP.' : report
     ].filter(Boolean);
-    updatePrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
+    updatePrompt(lines.join('\n'), stResultButtons(sent));
     setStatus(`bulk export: ${manifestFiles.length} branches`,report || stProblems.length ? 'warn' : 'ok');
     return true;
   }
@@ -4547,7 +4800,7 @@
         lines.push(...skipped);
       }
 
-      showPrompt(lines.join('\n'), {okText:'ok', cancel:false, onOK:hidePrompt});
+      showPrompt(lines.join('\n'), stResultButtons(sent));
       setStatus(
         remote.length ? 'See SillyTavern export results' : completed.length ? 'exported: ' + completed.map(x=>x.replace(/^•\s*/, '')).join(' + ') : 'export failed',
         !sent?.out.failed.length && (completed.length || remote.length) ? 'ok' : 'warn'
@@ -5764,6 +6017,15 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
   }
 
   function pngCardCrushonId(bytes){
+    return cardCrushonId(pngCardJson(bytes));
+  }
+
+  // True for a card whose creator hid the definition (see buildV2Card).
+  function pngCardPartial(bytes){
+    return pngCardJson(bytes)?.data?.extensions?.crushon?.definition_hidden === true;
+  }
+
+  function pngCardJson(bytes){
     if(!PNG_SIG.every((value, index)=>bytes[index]===value)) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const decoder = new TextDecoder();
@@ -5777,7 +6039,7 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
           try{
             const binary = atob(text.slice(6));
             const card = JSON.parse(decoder.decode(Uint8Array.from(binary, c=>c.charCodeAt(0))));
-            return cardCrushonId(card);
+            return card;
           }catch(_){ return null; }
         }
       }
@@ -6469,6 +6731,8 @@ article.msg .body img{max-width:100%;height:auto}pre,code{background:#0e0e0e;bor
     );
 
     if(q.defHidden){
+      // Lets the ST sender spot a partial card from the PNG alone.
+      data.extensions.crushon.definition_hidden = true;
       data.creator_notes +=
         '\nNOTE: the creator hid this character’s definition on CrushOn, ' +
         'so personality / scenario / example dialogue were not available.';
